@@ -39,7 +39,7 @@ from launch.actions import (DeclareLaunchArgument, GroupAction, IncludeLaunchDes
                             OpaqueFunction, TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node, SetParameter
 
 
@@ -85,6 +85,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             os.path.join(share, 'launch', 'cart_xarm6_gz.launch.py')),
         launch_arguments={
+            'arm': LaunchConfiguration('arm'),
             'world': os.path.join(share, 'worlds', 'cart_nav.world'),
             'use_rviz': 'false',
             'use_moveit': LaunchConfiguration('use_moveit'),
@@ -175,6 +176,12 @@ def generate_launch_description():
     aruco = Node(
         package='cart_xarm_bringup', executable='aruco_detector.py', name='aruco_detector',
         output='screen', condition=IfCondition(LaunchConfiguration('aruco')))
+    # Команда «паркуйся»: /park, /park_command, /park/status (docs/NAV.md §8б). Без use_sim_time.
+    parking = Node(
+        package='cart_xarm_bringup', executable='table_parking.py', name='table_parking',
+        output='screen', parameters=[{'use_sim_time': False}],
+        condition=IfCondition(PythonExpression(["'", LaunchConfiguration('parking'), "' == 'true' and '",
+                                                LaunchConfiguration('aruco'), "' == 'true'"])))
 
     # ---------- 7. Замок езды: тележка едет, только когда рука в позе для езды ----------
     # Поза для езды = arm_initial_positions этого launch. Без use_sim_time: узлу хватает
@@ -208,6 +215,10 @@ def generate_launch_description():
             'gripper_camera_preview', default_value='true',
             description='камера гриппера 640x400 — при езде она не нужна, экономим GPU/CPU'),
         DeclareLaunchArgument(
+            'arm', default_value='false',
+            description='рука на тележке: false (по умолчанию) — лёгкая симуляция без руки, для езды и '
+                        'парковки; true — с рукой (поза arm_initial_positions, тормоз arm_parked)'),
+        DeclareLaunchArgument(
             'aruco', default_value='true',
             description='aruco_detector: метка ArUco на торце стола (парковка) по передней камере, '
                         '/aruco/marker_pose, /detected_dock_pose'),
@@ -220,7 +231,12 @@ def generate_launch_description():
             'arm_lock', default_value='false',
             description='замок езды arm_drive_lock (docs/REAL_ROBOT.md): команды скорости идут '
                         'collision_monitor -> /cmd_vel_to_lock -> замок -> /cmd_vel и доходят до '
-                        'колёс, только когда рука в позе для езды (arm_initial_positions)'),
+                        'колёс, только когда рука в позе для езды (arm_initial_positions). Нужен arm:=true: '
+                        'без руки замок закрыт всегда'),
+        DeclareLaunchArgument(
+            'parking', default_value='true',
+            description='table_parking: команда «паркуйся» (/park) — встать у стола боком, правым бортом '
+                        '(нужен aruco:=true)'),
         DeclareLaunchArgument('spawn_x', default_value='-2.0'),
         DeclareLaunchArgument('spawn_y', default_value='0.0'),
         DeclareLaunchArgument('spawn_yaw', default_value='0.0'),
@@ -231,5 +247,5 @@ def generate_launch_description():
         TimerAction(period=6.0, actions=[nav_bridge]),
         TimerAction(period=10.0, actions=[slam, octomap, rviz]),
         # Nav2 ждёт map -> base_footprint: после первой карты slam_toolbox
-        TimerAction(period=30.0, actions=[nav2, watchdog]),
+        TimerAction(period=30.0, actions=[nav2, watchdog, parking]),
     ])

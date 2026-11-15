@@ -108,7 +108,7 @@ Footprint c2l-v3: x от −0.2 до 0.84, y ±0.31 — **без руки**.
 
 ### Что сделано в симуляции (2026-11-15)
 
-Запуск: `ros2 launch cart_xarm_bringup cart_nav_gz.launch.py arm_safety:=true arm_lock:=true`.
+Запуск: `ros2 launch cart_xarm_bringup cart_nav_gz.launch.py arm:=true arm_safety:=true arm_lock:=true`.
 По умолчанию оба флага выключены, Nav2 получает `nav2_cart.yaml` без изменений.
 
 Цепочка скорости при обоих флагах:

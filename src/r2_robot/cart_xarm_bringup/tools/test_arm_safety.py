@@ -6,7 +6,7 @@ test_arm_safety — проверка ограничений «тележка с 
 
 Нужна запущенная навигация с обоими флагами (Nav2 active, рука запаркована в позе для езды):
   ros2 launch cart_xarm_bringup cart_nav_gz.launch.py headless:=true use_rviz:=false \\
-      arm_safety:=true arm_lock:=true
+      arm:=true arm_safety:=true arm_lock:=true
   python3 test_arm_safety.py            # в том же ROS_DOMAIN_ID и GZ_PARTITION
 
 Команды скорости тест подаёт прямо на вход collision_monitor (/cmd_vel_smoothed), минуя
