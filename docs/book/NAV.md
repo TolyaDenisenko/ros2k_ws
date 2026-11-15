@@ -123,6 +123,11 @@ velocity_smoother ─cmd_vel_smoothed→ collision_monitor ─/cmd_vel→ мос
 `/cmd_vel` — обычный `geometry_msgs/Twist` без штампа времени
 (`enable_stamped_cmd_vel: false`): его ждут мост gz и `arm_parking`.
 
+С `arm_lock:=true` между `collision_monitor` и колёсами стоит замок езды:
+`collision_monitor ─/cmd_vel_to_lock→ arm_drive_lock ─/cmd_vel→ мост gz`; пока рука не в позе
+для езды, к колёсам уходят нули (`/arm_drive_lock/state`, `/arm_drive_lock/reason`).
+`arm_parking` слушает `/cmd_vel` после замка. Подробно: [REAL_ROBOT.md](../REAL_ROBOT.md) §3.
+
 ## 4. Карты
 
 Сейчас строятся три карты, все заново при каждом запуске.
@@ -289,6 +294,8 @@ ros2 topic echo /collision_monitor_state
 | Тележка завалилась или подпрыгивает при езде | в симуляции привод — `DiffDrive` на колёсах (цилиндры в коллизиях, кастеры без трения), рука стоит на тормозе (`arm_hold_controller`); старые причины — STATUS K10 | проверить `ros2 control list_controllers`: `arm_hold_controller` active, `xarm6_traj_controller` inactive (парковка) |
 | Nav2 или SLAM не поднялись (сообщения `Action server ... not available after waiting for 30.00s`) | гонка при старте; `nav_bringup_watchdog` сам делает RESET + STARTUP (до 4 раз, первая проверка через ~85 с после запуска) | если не помогло: `ros2 service call /lifecycle_manager_navigation/manage_nodes nav2_msgs/srv/ManageLifecycleNodes "{command: 3}"`, затем `{command: 0}` |
 | Nav2 или SLAM не поднялись, сервисы «не находятся», `failed to send response ... timeout` | накопился мусор Fast DDS в `/dev/shm` после аварийно убитых запусков | закрыть всё ROS, `fastdds shm clean`, запустить заново |
+| SLAM не поднялся: в логе `[slam_toolbox.rclcpp]: failed to send response to /slam_toolbox/change_state (timeout): client will not receive response`; страж `nav_bringup_watchdog` пишет «RESET -> не выполнен»; потом Nav2 падает на `transform from base_footprint to map did not become available`. Та же природа у `Failed to send goal response (timeout)` в `bt_navigator` | гонка обнаружения Fast DDS при одновременном старте: `slam_toolbox` выполнил `configure`, но ответ не дошёл до `lifecycle_manager_slam`; тот ждёт ответа бесконечно и не отвечает стражу. Наблюдалось в части изолированных прогонов 2026-11-15 | перезапустить launch (Ctrl+C, §1.3 в [RUN_SCENARIOS.md](RUN_SCENARIOS.md), запуск заново). Исправление не сделано |
+| Тележка не едет при `arm_lock:=true`, в логе `команда езды заблокирована: ...` | замок закрыт: рука не в позе для езды или нет `/joint_states` | `ros2 topic echo --once /arm_drive_lock/reason`; вернуть руку в `arm_initial_positions` (замок сам её не двигает) |
 | В логе `Control loop missed its desired rate` | сим-время идёт не 1:1 с реальным | на езду не влияет |
 
 ## 8а. Метка ArUco для парковки у стола (этапы 1–2 из 5, 2026-11-11)

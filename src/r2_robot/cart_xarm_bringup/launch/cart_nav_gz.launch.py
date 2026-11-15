@@ -29,15 +29,47 @@ slam_toolbox, octomap_server). Стек тележки quasi_ros_c1 (fuse, STVL,
   ros2 run nav2_map_server map_saver_cli -f ~/cart_map
 """
 import os
+import tempfile
+
+import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, GroupAction, IncludeLaunchDescription,
-                            TimerAction)
+                            OpaqueFunction, TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, SetParameter
+
+
+def _merge(base, over):
+    """Слияние словарей yaml: словари по ключам, остальное заменяется."""
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def nav2_params_file(share, arm_safety, arm_lock):
+    """nav2_cart.yaml как есть; arm_safety — с наложенным nav2_cart_arm_safety.yaml;
+    arm_lock — collision_monitor отдаёт скорость замку arm_drive_lock, а не колёсам."""
+    base = os.path.join(share, 'config', 'nav2_cart.yaml')
+    if not (arm_safety or arm_lock):
+        return base
+    with open(base) as f:
+        params = yaml.safe_load(f)
+    if arm_safety:
+        with open(os.path.join(share, 'config', 'nav2_cart_arm_safety.yaml')) as f:
+            params = _merge(params, yaml.safe_load(f))
+    if arm_lock:
+        params = _merge(params, {'collision_monitor': {'ros__parameters': {
+            'cmd_vel_out_topic': 'cmd_vel_to_lock'}}})
+    out = tempfile.NamedTemporaryFile('w', prefix='nav2_cart_arm_safety_', suffix='.yaml',
+                                      delete=False)
+    yaml.safe_dump(params, out, sort_keys=False)
+    out.close()
+    return out.name
 
 
 def generate_launch_description():
@@ -93,16 +125,22 @@ def generate_launch_description():
     # ---------- 4. Nav2 ----------
     # bond_timeout: lifecycle_manager из navigation_launch не читает params_file, а
     # штатных 4 с при одновременном старте всей симуляции не хватало — bringup обрывался.
-    nav2 = GroupAction([SetParameter('bond_timeout', 30.0), IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(os.path.join(
-            get_package_share_directory('nav2_bringup'), 'launch', 'navigation_launch.py')),
-        launch_arguments={
-            'use_sim_time': 'true',
-            'params_file': cfg('nav2_cart.yaml'),
-            'autostart': 'true',
-            # без композиции: с ней LoadComposableNodes подвисал на 2-м компоненте
-            'use_composition': 'False',
-        }.items())])
+    # arm_safety:=true — ограничения тележки с рукой (config/nav2_cart_arm_safety.yaml
+    # поверх nav2_cart.yaml: скорости, ускорения, зоны stop/slowdown); по умолчанию нет.
+    def nav2_action(context):
+        arm_safety = LaunchConfiguration('arm_safety').perform(context).lower() == 'true'
+        arm_lock = LaunchConfiguration('arm_lock').perform(context).lower() == 'true'
+        return [GroupAction([SetParameter('bond_timeout', 30.0), IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(
+                get_package_share_directory('nav2_bringup'), 'launch', 'navigation_launch.py')),
+            launch_arguments={
+                'use_sim_time': 'true',
+                'params_file': nav2_params_file(share, arm_safety, arm_lock),
+                'autostart': 'true',
+                # без композиции: с ней LoadComposableNodes подвисал на 2-м компоненте
+                'use_composition': 'False',
+            }.items())])]
+    nav2 = OpaqueFunction(function=nav2_action)
 
     # ---------- 5. OctoMap по передней камере ----------
     octomap = Node(
@@ -138,6 +176,15 @@ def generate_launch_description():
         package='cart_xarm_bringup', executable='aruco_detector.py', name='aruco_detector',
         output='screen', condition=IfCondition(LaunchConfiguration('aruco')))
 
+    # ---------- 7. Замок езды: тележка едет, только когда рука в позе для езды ----------
+    # Поза для езды = arm_initial_positions этого launch. Без use_sim_time: узлу хватает
+    # времени прихода сообщений (rclpy со временем симуляции — ~9% ядра на /clock).
+    arm_lock = Node(
+        package='cart_xarm_bringup', executable='arm_drive_lock.py', name='arm_drive_lock',
+        parameters=[{'drive_pose': LaunchConfiguration('arm_initial_positions'),
+                     'cmd_vel_in': '/cmd_vel_to_lock', 'cmd_vel_out': '/cmd_vel'}],
+        output='screen', condition=IfCondition(LaunchConfiguration('arm_lock')))
+
     return LaunchDescription([
         DeclareLaunchArgument('use_rviz', default_value='true'),
         DeclareLaunchArgument(
@@ -164,10 +211,21 @@ def generate_launch_description():
             'aruco', default_value='true',
             description='aruco_detector: метка ArUco на торце стола (парковка) по передней камере, '
                         '/aruco/marker_pose, /detected_dock_pose'),
+        DeclareLaunchArgument(
+            'arm_safety', default_value='false',
+            description='ограничения тележки с рукой (docs/REAL_ROBOT.md): скорость 0.3 м/с, '
+                        'ускорение 0.5 м/с², зоны stop/slowdown в collision_monitor '
+                        '(config/nav2_cart_arm_safety.yaml поверх nav2_cart.yaml)'),
+        DeclareLaunchArgument(
+            'arm_lock', default_value='false',
+            description='замок езды arm_drive_lock (docs/REAL_ROBOT.md): команды скорости идут '
+                        'collision_monitor -> /cmd_vel_to_lock -> замок -> /cmd_vel и доходят до '
+                        'колёс, только когда рука в позе для езды (arm_initial_positions)'),
         DeclareLaunchArgument('spawn_x', default_value='-2.0'),
         DeclareLaunchArgument('spawn_y', default_value='0.0'),
         DeclareLaunchArgument('spawn_yaw', default_value='0.0'),
         cart,
+        arm_lock,
         TimerAction(period=10.0, actions=[aruco]),
         # после спавна тележки (cart_xarm6_gz: спавн через 4 с)
         TimerAction(period=6.0, actions=[nav_bridge]),
