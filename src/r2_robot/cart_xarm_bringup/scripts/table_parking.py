@@ -88,6 +88,9 @@ class TableParking(Node):
         dp('tol_xy', 0.03)             # м
         dp('tol_yaw', 0.035)           # рад (~2°)
         dp('nav_timeout', 120.0)       # с
+        dp('search_step_deg', 30.0)    # °: шаг поворота при поиске метки (камера видит ~±45°)
+        dp('search_wait_first', 3.0)   # с: ждать метку стоя, прежде чем поворачиваться
+        dp('search_wait_step', 2.0)    # с: ждать метку после каждого шага поворота
         dp('search_clearance', 0.75)   # м: ближе препятствие по /scan — поворот для поиска метки запрещён
         self.p = lambda n: self.get_parameter(n).value
 
@@ -99,6 +102,9 @@ class TableParking(Node):
         self.pub_target = self.create_publisher(PoseStamped, '/park/target', lat)
         self.create_subscription(PoseStamped, '/aruco/marker_pose', self.on_marker, 10)
         self.create_subscription(String, '/park_command', self.on_text, 10)
+        # режим тележки (mode_manager.py): в «работе рукой» колёса на тормозе — не парковаться
+        self.cart_mode = None
+        self.create_subscription(String, '/cart_mode/state', lambda m: setattr(self, 'cart_mode', m.data), lat)
         self.scan_min = None
         self.create_subscription(LaserScan, '/scan', self.on_scan, 5)
         self.create_service(Trigger, '/park', self.on_park)
@@ -141,6 +147,10 @@ class TableParking(Node):
     def start(self):
         if self.worker and self.worker.is_alive():
             return False, 'парковка уже идёт'
+        if self.cart_mode not in (None, 'drive'):
+            msg = f'режим тележки «{self.cart_mode}» — парковка только в езде: /cart_mode/drive'
+            self.status('ошибка: ' + msg)
+            return False, msg
         self.cancel.clear()
         self.worker = threading.Thread(target=self.run, daemon=True)
         self.worker.start()
@@ -195,40 +205,46 @@ class TableParking(Node):
         self.pub_cmd.publish(t)
 
     # ---------- шаги ----------
+    def wait_marker(self, seconds, max_age=1.5):
+        """Ждать стоя свежий замер метки до seconds секунд."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.fresh_marker(max_age):
+                return True
+            self.sleep(0.1)
+        return False
+
     def find_marker(self):
+        """Метка видна — дальше; нет — поворот ШАГАМИ, после каждого шага стоим и ждём замер.
+        Под нагрузкой детектор выдаёт замеры редко и с задержкой (2026-11-16, load 50): при
+        непрерывном повороте тележка проскакивала метку и крутилась полный круг."""
         self.status('1/6 ищу метку')
-        if self.fresh_marker(1.0):
+        if self.wait_marker(self.p('search_wait_first')):
             return
         # Корпус 1.06 м, нос в 0.84 м от центра поворота: поворот на месте у стола заденет его углом.
         if self.scan_min is None or self.scan_min < self.p('search_clearance'):
             d = 'нет /scan' if self.scan_min is None else f'препятствие в {self.scan_min:.2f} м'
             raise ParkError(f'метки не видно, а поворачиваться опасно ({d}). '
                             f'Отведите тележку и поставьте носом к торцу стола')
-        _, _, y0 = self.robot_pose()
-        turned, last = 0.0, y0
-        while turned < 2 * math.pi + 0.3:
-            self.cmd(0.0, self.p('search_speed'))
-            self.sleep(0.1)
-            if self.fresh_marker(0.3):
-                self.halt()
-                self.sleep(1.0)            # остановились — дать детектору свежие кадры
-                if self.fresh_marker(1.0):
-                    return
-            _, _, y = self.robot_pose()
-            turned += abs(wrap(y - last))
-            last = y
-        self.halt()
-        raise ParkError('метка не найдена (повернулся на 360°)')
+        step = math.radians(self.p('search_step_deg'))
+        n = int(math.ceil(2 * math.pi / step))
+        for i in range(n):
+            _, _, y0 = self.robot_pose()
+            self.status(f'1/6 метки не видно, поворот {i + 1}/{n} на {self.p("search_step_deg"):.0f}°')
+            self.rotate_to(wrap(y0 + step))
+            if self.wait_marker(self.p('search_wait_step')):
+                return
+        raise ParkError(f'метка не найдена (повернулся на 360° шагами по {self.p("search_step_deg"):.0f}°)')
 
     def measure_table(self):
         """Метка → (центр торца xy, ось стола u) в map."""
         self.status('2/6 измеряю метку')
         n = int(self.p('samples'))
         pts, axes, seen = [], [], set()
-        end = time.monotonic() + 15.0
+        end = time.monotonic() + 30.0      # под нагрузкой замеры приходят редко
         while len(pts) < n and time.monotonic() < end:
             self.sleep(0.05)
-            m = self.fresh_marker(0.3)
+            m = self.fresh_marker(1.5)
             if m is None or id(m) in seen:
                 continue
             seen.add(id(m))

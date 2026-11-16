@@ -30,6 +30,9 @@ arm_parking (auto_park_on_drive): он слушает /cmd_vel ПОСЛЕ зам
          тип geometry_msgs/Twist; stamped:=true — TwistStamped (так на тележке c1)
   топик  /arm_drive_lock/state  (std_msgs/Bool, transient_local) — true: езда разрешена
   топик  /arm_drive_lock/reason (std_msgs/String, transient_local) — почему закрыт
+  вход   /cart_brake (std_msgs/Bool, transient_local) — тормоз колёс: true — замок закрыт ВСЕГДА,
+         даже если рука в позе для езды (режим «работа рукой», mode_manager.py). Нет сообщений —
+         тормоз выключен, поведение как раньше.
 
 Параметры
   drive_pose 'j1 j2 j3 j4 j5 j6' (рад, обязателен)   joints [joint1..joint6]
@@ -86,6 +89,8 @@ class ArmDriveLock(Node):
         self.pub_cmd = self.create_publisher(msg_type, self.get_parameter('cmd_vel_out').value, 10)
         self.create_subscription(msg_type, self.get_parameter('cmd_vel_in').value, self.on_cmd, 10)
         self.create_subscription(JointState, '/joint_states', self.on_joints, 10)
+        self.brake = False
+        self.create_subscription(Bool, '/cart_brake', self.on_brake, latched)
         self.create_timer(0.1, self.update)
         self.set_state(False, 'нет /joint_states руки')
         self.get_logger().info(
@@ -107,8 +112,18 @@ class ArmDriveLock(Node):
         return max(((j, abs(self.joint_pos[j] - p)) for j, p in zip(self.joints, self.drive_pose)),
                    key=lambda jd: jd[1])
 
+    def on_brake(self, msg: Bool):
+        if msg.data != self.brake:
+            self.get_logger().info('тормоз колёс ' + ('включён' if msg.data else 'снят'))
+        self.brake = bool(msg.data)
+        self.update()
+
     def update(self):
         now = time.monotonic()
+        if self.brake:
+            self.in_pose_since = None
+            self.set_state(False, 'тормоз колёс включён (режим «работа рукой»)')
+            return
         if (self.joints_stamp is None or len(self.joint_pos) < len(self.joints)
                 or now - self.joints_stamp > self.js_timeout):
             self.in_pose_since = None

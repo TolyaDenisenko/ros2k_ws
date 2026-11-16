@@ -77,6 +77,71 @@ ros2 launch cart_xarm_bringup cart_nav_gz.launch.py headless:=true arm:=true
 `use_moveit:=false` (MoveIt — по желанию). Помните, что с рукой навигация на этом ПК может не
 подняться (замер выше): закройте другие симуляции, `use_octomap:=false`, `use_rviz:=false`.
 
+### 0.1а. Режимы «езда» и «работа рукой»
+
+`ros2 launch cart_xarm_bringup cart_modes_gz.launch.py` — тележка с рукой: в езде процессы руки
+остановлены, по `/cart_mode/work` колёса на тормоз, Nav2 на паузу, MoveIt/камера/вакуум
+запускаются; `/cart_mode/drive` — обратно. Подробно — [CART_MODES.md](CART_MODES.md).
+
+### 0.2. Симуляция отдельно, окна отдельно (RViz, Gazebo)
+
+Удобный порядок работы: **сначала** запускается чисто процесс симуляции, без окон; **потом**, когда
+нужно, — RViz навигации, RViz руки или оба, и окно Gazebo. Любое окно можно закрыть и открыть
+снова: симуляция при этом не останавливается. Так меньше нагрузка и меньше срывов при старте.
+
+**Шаг 1. Процесс симуляции, без окон** (терминал 1):
+
+| Что нужно | Команда |
+|---|---|
+| Навигация без руки | `ros2 launch cart_xarm_bringup cart_nav_gz.launch.py headless:=true use_rviz:=false use_octomap:=false` |
+| Навигация с рукой и MoveIt | `ros2 launch cart_xarm_bringup cart_nav_gz.launch.py headless:=true use_rviz:=false use_octomap:=false arm:=true use_moveit:=true` |
+| Тележка с рукой и MoveIt, без навигации | `ros2 launch cart_xarm_bringup cart_xarm6_gz.launch.py headless:=true use_rviz:=false` |
+
+- `headless:=true` — без окна Gazebo (физика и камеры работают);
+- `use_rviz:=false` — без встроенного RViz;
+- `use_octomap:=false` — без 3D-карты OctoMap: Nav2 она не нужна, препятствия он берёт от лидара
+  и камеры.
+
+Перед стартом, если прошлые запуски падали: `fastdds shm clean`, `ros2 daemon stop` и дождаться,
+пока `uptime` покажет load average ниже 3.
+
+**Шаг 2. RViz — когда нужен** (терминал 2), файл `launch/cart_rviz.launch.py`:
+
+| Окно | Команда | Что в нём |
+|---|---|---|
+| Навигация | `ros2 launch cart_xarm_bringup cart_rviz.launch.py` | карта SLAM, costmap, путь, кнопка «2D Goal Pose» |
+| Рука | `ros2 launch cart_xarm_bringup cart_rviz.launch.py view:=arm` | тележка + панель MoveIt (Motion Planning), кнопка вакуума |
+| Оба | `ros2 launch cart_xarm_bringup cart_rviz.launch.py view:=both` | два окна: навигация и рука |
+
+Для `view:=arm` и `both` нужна симуляция с рукой и MoveIt (`arm:=true use_moveit:=true` или
+`cart_xarm6_gz`). Панель MoveIt получает описание руки и настройки планировщика так же, как
+встроенный RViz: через `xarm_moveit_config/launch/_robot_moveit_common.launch.py` с новым аргументом
+`start_move_group:=false` — запускается только окно, второй `move_group` не появляется. Если
+симуляция запущена с `camera_model:=d435i`, добавьте то же и сюда.
+
+**Шаг 3. Окно Gazebo — когда нужно** (терминал 3), файл `launch/gz_gui.launch.py`:
+
+```bash
+ros2 launch cart_xarm_bringup gz_gui.launch.py
+```
+
+Это то же, что `gz sim -g`, но с путём к текстурам мира (иначе метка ArUco — серый квадрат). Окно
+добавляет ~1–2 ядра. Если симуляция запущена с `GZ_PARTITION=...`, задайте то же значение и здесь.
+
+**Без окон вообще** — команды из терминала:
+
+```bash
+ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
+  "{pose: {header: {frame_id: map}, pose: {position: {x: 1.0, y: -1.5}, orientation: {w: 1.0}}}}"
+ros2 service call /park std_srvs/srv/Trigger        # «паркуйся», ход — ros2 topic echo /park/status
+```
+
+⚠️ Проверено 2026-11-16: оба launch-файла разбираются, окна стартуют с нужными конфигурациями,
+`move_group` в системе остаётся один. **Сами окна не проверены** — у меня нет экрана; если панель
+MoveIt в `view:=arm` пишет ошибку про `robot_description_semantic` или кинематику, пришлите лог.
+Встроенный RViz руки (`cart_xarm6_gz` без `use_rviz:=false`) при закрытии останавливает всю
+симуляцию — так устроен launch UFactory; отдельный `cart_rviz` закрывается сам по себе.
+
 ---
 
 ## 1. Подготовка

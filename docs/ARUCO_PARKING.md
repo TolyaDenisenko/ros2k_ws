@@ -31,8 +31,17 @@
 | Старт тележки в другом месте | добавить `spawn_x:=-1.5 spawn_y:=-1.0 spawn_yaw:=0.8` |
 | Без парковки / без детектора метки | добавить `parking:=false` / `aruco:=false` |
 
-**Окно Gazebo отдельно.** Симуляцию можно запустить с `headless:=true`, а окно открыть потом,
-вторым терминалом, и закрывать когда угодно — симуляция при этом не останавливается:
+**Окна отдельно от симуляции** (подробно — [RUN_SCENARIOS.md](RUN_SCENARIOS.md) §0.2). Запустить
+симуляцию с `headless:=true use_rviz:=false`, а окна — потом, когда нужны:
+
+```bash
+ros2 launch cart_xarm_bringup cart_rviz.launch.py              # RViz навигации
+ros2 launch cart_xarm_bringup cart_rviz.launch.py view:=arm    # RViz руки (MoveIt), нужно arm:=true use_moveit:=true
+ros2 launch cart_xarm_bringup cart_rviz.launch.py view:=both   # оба окна
+ros2 launch cart_xarm_bringup gz_gui.launch.py                 # окно Gazebo
+```
+
+**Окно Gazebo без launch-файла** — то же самое вручную:
 
 ```bash
 source ~/ros2k_ws/install/setup.bash

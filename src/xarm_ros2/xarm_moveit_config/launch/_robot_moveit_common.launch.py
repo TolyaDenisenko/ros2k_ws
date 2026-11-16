@@ -248,10 +248,13 @@ def launch_setup(context, *args, **kwargs):
     # }
 
     # Start the actual move_group node/action server
+    # start_move_group:=false — только RViz с панелью MoveIt к уже работающему move_group
+    # (cart_xarm_bringup/launch/cart_rviz.launch.py view:=arm)
     move_group_node = Node(
         package='moveit_ros_move_group',
         executable='move_group',
         output='screen',
+        condition=IfCondition(LaunchConfiguration('start_move_group', default='true')),
         parameters=[
             {'use_sim_time': use_sim_time},
             robot_description_parameters,
