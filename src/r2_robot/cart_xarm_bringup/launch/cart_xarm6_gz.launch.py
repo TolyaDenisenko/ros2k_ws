@@ -98,8 +98,11 @@ def generate_launch_description():
         ' with_arm:=', arm,
         # Без нод захвата плагин приваривания pick_box не нужен: он приваривает коробку к руке
         # при загрузке, а отпускает её vacuum_gripper_sim; без него коробку тащит тележка.
+        # vacuum_targets: auto — как раньше (pick_box при manipulation_nodes:=true, иначе none);
+        # иначе — список моделей через пробел (сценарий cart_pick_gz: предметы первого стола)
         ' vacuum_targets:="', PythonExpression(
-            ["'pick_box' if '", LaunchConfiguration('manipulation_nodes'), "' == 'true' else 'none'"]), '"',
+            ["('pick_box' if '", LaunchConfiguration('manipulation_nodes'), "' == 'true' else 'none') if '",
+             LaunchConfiguration('vacuum_targets'), "' == 'auto' else '", LaunchConfiguration('vacuum_targets'), "'"]), '"',
         ' xarm_initial_positions:="', LaunchConfiguration('arm_initial_positions'), '"',
         ' arm_offset_xyz:="', LaunchConfiguration('arm_offset_xyz'), '"',
         ' arm_offset_rpy:="', LaunchConfiguration('arm_offset_rpy'), '"',
@@ -516,6 +519,11 @@ def generate_launch_description():
             description='Ноды захвата: vacuum_gripper_sim, vacuum_rviz_button, '
                         'scene_markers, grasp_analyzer, облако камеры гриппера. '
                         'false — только езда (arm_parking остаётся)'),
+        DeclareLaunchArgument(
+            'vacuum_targets', default_value='auto',
+            description='модели, которые вакуум может приварить (DetachableJoint), через пробел. auto — '
+                        'pick_box при manipulation_nodes:=true, иначе none (как раньше). Плагин приваривает '
+                        'их при загрузке: нужен работающий vacuum_gripper_sim, он отпускает их при старте'),
         DeclareLaunchArgument(
             'front_camera', default_value='true',
             description='Передняя камера тележки Orbbec 335Le (/front_camera/..., '

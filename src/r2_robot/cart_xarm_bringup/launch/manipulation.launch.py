@@ -77,6 +77,7 @@ def generate_launch_description():
     vacuum_sim = Node(
         package='xarm_grasping', executable='vacuum_gripper_sim.py', name='vacuum_gripper_sim',
         respawn=True, respawn_delay=2.0,
+        condition=IfCondition(LaunchConfiguration('vacuum')),
         parameters=[{'use_sim_time': True,
                      'robot_model_name': 'cart_xarm6',
                      'object_names': ['pick_box'],
@@ -148,6 +149,9 @@ def generate_launch_description():
                                           'cart_xarm6_gz.launch.py (симуляция с рукой)'),
         DeclareLaunchArgument('moveit_rviz', default_value='false',
                               description='открыть RViz MoveIt (закрытие окна останавливает этот launch)'),
+        DeclareLaunchArgument('vacuum', default_value='true',
+                              description='vacuum_gripper_sim для pick_box; false — вакуум запущен отдельно '
+                                          '(cart_pick_gz: свой, на все предметы, работает всё время)'),
         DeclareLaunchArgument('grasp_analyzer', default_value='true',
                               description='старый анализатор захвата (цилиндр)'),
         gz_bridge_orbbec, gz_bridge_d435i, camera_points,

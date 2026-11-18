@@ -27,7 +27,8 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped, Twist
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs_py import point_cloud2
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
@@ -91,6 +92,13 @@ class TableParking(Node):
         dp('search_step_deg', 30.0)    # °: шаг поворота при поиске метки (камера видит ~±45°)
         dp('search_wait_first', 3.0)   # с: ждать метку стоя, прежде чем поворачиваться
         dp('search_wait_step', 2.0)    # с: ждать метку после каждого шага поворота
+        dp('marker_id', -1)            # метка стола: -1 — /aruco/marker_pose (как раньше), N — /aruco/id_N/pose
+        dp('tof_correct', True)        # доводка по ToF правого борта (6 — сзади, 7 — спереди)
+        dp('tof_topics', ['/range6_pcl', '/range7_pcl'])
+        dp('table_top', 0.925)         # м над полом: торец столешницы — полоса [top-0.06, top+0.005]
+        dp('tof_tol', 0.015)           # м: допуск зазора и разницы зазоров спереди/сзади
+        dp('tof_tries', 3)             # сколько раз переделать доводку по ToF
+        dp('backup', 0.6)              # м: отъезд назад перед повторной доводкой
         dp('search_clearance', 0.75)   # м: ближе препятствие по /scan — поворот для поиска метки запрещён
         self.p = lambda n: self.get_parameter(n).value
 
@@ -100,7 +108,13 @@ class TableParking(Node):
         self.pub_status = self.create_publisher(String, '/park/status', lat)
         self.pub_cmd = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pub_target = self.create_publisher(PoseStamped, '/park/target', lat)
-        self.create_subscription(PoseStamped, '/aruco/marker_pose', self.on_marker, 10)
+        self.markers = {}            # номер метки (-1 — «главная») -> (время приёма, PoseStamped)
+        self.create_subscription(PoseStamped, '/aruco/marker_pose', lambda m: self.on_marker(m, -1), 10)
+        for i in range(10):          # детектор публикует /aruco/id_<N>/pose для каждой найденной метки
+            self.create_subscription(PoseStamped, f'/aruco/id_{i}/pose', lambda m, i=i: self.on_marker(m, i), 10)
+        self.tof = {}                # топик -> последнее облако
+        for tp in self.p('tof_topics'):
+            self.create_subscription(PointCloud2, tp, lambda m, tp=tp: self.tof.__setitem__(tp, m), 5)
         self.create_subscription(String, '/park_command', self.on_text, 10)
         # режим тележки (mode_manager.py): в «работе рукой» колёса на тормозе — не парковаться
         self.cart_mode = None
@@ -110,7 +124,6 @@ class TableParking(Node):
         self.create_service(Trigger, '/park', self.on_park)
         self.create_service(Trigger, '/park/cancel', self.on_cancel)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose')
-        self.marker = None          # (время приёма, PoseStamped)
         self.worker = None
         self.cancel = threading.Event()
         self.nav_handle = None
@@ -121,8 +134,12 @@ class TableParking(Node):
         self.get_logger().info(text)
         self.pub_status.publish(String(data=text))
 
-    def on_marker(self, m):
-        self.marker = (time.monotonic(), m)
+    def on_marker(self, m, mid):
+        self.markers[mid] = (time.monotonic(), m)
+
+    @property
+    def marker(self):
+        return self.markers.get(int(self.p('marker_id')))
 
     def on_scan(self, m):
         r = [x for x in m.ranges if m.range_min < x < m.range_max]
@@ -349,6 +366,75 @@ class TableParking(Node):
         self.sleep(0.5)
         self.rotate_to(yaw)
 
+    # ---------- доводка по ToF правого борта ----------
+    def tof_edge(self):
+        """Точки торца столешницы от ToF правого борта в map: {топик: ближайшая точка (x, y)}.
+        Датчики на высоте ~0.93 м смотрят вбок и вниз на 30°: при зазоре 5–10 см часть лучей
+        попадает в торец столешницы (полоса высот top-0.06…top). Берём ближайшую к борту точку."""
+        top = self.p('table_top')
+        out = {}
+        for tp, msg in list(self.tof.items()):
+            try:
+                tr = self.tf.lookup_transform(self.p('map_frame'), msg.header.frame_id, rclpy.time.Time())
+                tb = self.tf.lookup_transform(self.p('base_frame'), msg.header.frame_id, rclpy.time.Time())
+            except Exception:       # noqa: BLE001
+                continue
+            pts = point_cloud2.read_points_numpy(msg, field_names=('x', 'y', 'z'), skip_nans=True)
+            pts = pts[np.isfinite(pts).all(1)]
+            if not len(pts):
+                continue
+
+            def to(t, P):
+                q = t.transform.rotation
+                tt = t.transform.translation
+                rot = np.array([quat_rot((q.x, q.y, q.z, q.w), e) for e in np.eye(3)]).T
+                return P @ rot.T + [tt.x, tt.y, tt.z]
+            pb = to(tb, pts)                 # в base_footprint: z — высота над полом
+            band = (pb[:, 2] > top - 0.06) & (pb[:, 2] < top + 0.005) & (pb[:, 1] < -HALF_WIDTH + 0.02)
+            if band.sum() < 3:
+                continue
+            k = np.argmax(pb[band, 1])       # ближайшая к борту (наибольшая y при y < 0)
+            pm = to(tr, pts[band][k:k + 1])[0]
+            out[tp] = (pm[0], pm[1], -pb[band, 1][k] - HALF_WIDTH)
+        return out
+
+    def tof_check(self, park, yaw):
+        """Зазор по ToF спереди и сзади. Возвращает (новая точка стоянки, новый курс) или None, если
+        в допуске / ToF не видят кромку."""
+        self.sleep(1.0)                      # свежие облака после остановки
+        e = self.tof_edge()
+        tps = self.p('tof_topics')
+        if not all(t in e for t in tps):
+            self.status(f'ToF: кромка видна не обоими датчиками ({len(e)} из {len(tps)}) — без поправки')
+            return None
+        (xr, yr, gr), (xf, yf, gf) = e[tps[0]], e[tps[1]]
+        gap = self.p('gap')
+        d = np.array([xf - xr, yf - yr])
+        self.last_tof = (gr, gf)
+        self.status(f'ToF: зазор сзади {gr * 1000:.0f} мм, спереди {gf * 1000:.0f} мм (цель {gap * 1000:.0f})')
+        if abs(gr - gap) <= self.p('tof_tol') and abs(gf - gap) <= self.p('tof_tol'):
+            return None
+        # настоящая кромка: линия через точки торца; стоянка — на (gap + полширины) от неё
+        h_new = d / np.linalg.norm(d)
+        if h_new.dot([math.cos(yaw), math.sin(yaw)]) < 0:
+            h_new = -h_new
+        n_new = np.array([-h_new[1], h_new[0]])          # влево от курса — от стола
+        edge0 = np.array([xr, yr])
+        off = gap + HALF_WIDTH
+        park_new = edge0 + h_new * (park - edge0).dot(h_new) + n_new * off
+        return park_new, math.atan2(h_new[1], h_new[0])
+
+    def backup(self, dist):
+        x0, y0, _ = self.robot_pose()
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            x, y, _ = self.robot_pose()
+            if math.hypot(x - x0, y - y0) >= dist:
+                break
+            self.cmd(-self.p('creep_speed'), 0.0)
+            self.sleep(0.05)
+        self.halt()
+
     def run(self):
         try:
             self.find_marker()
@@ -363,13 +449,27 @@ class TableParking(Node):
                         f'подход ({pre[0]:.2f}, {pre[1]:.2f})')
             self.nav_to(pre, yaw)
             self.creep(park, yaw)
+            self.last_tof = None
+            if self.p('tof_correct'):
+                for k in range(int(self.p('tof_tries'))):
+                    fix = self.tof_check(park, yaw)
+                    if fix is None:
+                        break
+                    park, yaw = fix
+                    self.status(f'5/6 ToF: поправка {k + 1} — назад {self.p("backup"):.1f} м и снова вдоль кромки')
+                    self.backup(self.p('backup'))
+                    self.creep(park, yaw)
+                else:
+                    self.tof_check(park, yaw)
             x, y, th = self.robot_pose()
             h = np.array([math.cos(yaw), math.sin(yaw)])
             d = np.array([x, y]) - park
             e_along, e_lat, e_yaw = d.dot(h), d.dot([-h[1], h[0]]), wrap(th - yaw)
             ok = abs(e_along) <= self.p('tol_xy') and abs(e_lat) <= self.p('tol_xy') and abs(e_yaw) <= self.p('tol_yaw')
+            tof = (f'; ToF: зазор {self.last_tof[0] * 1000:.0f}/{self.last_tof[1] * 1000:.0f} мм (сзади/спереди)'
+                   if self.last_tof else '')
             self.status(f'6/6 {"стою" if ok else "стою НЕТОЧНО"}: вдоль {e_along * 1000:+.0f} мм, '
-                        f'вбок {e_lat * 1000:+.0f} мм, курс {math.degrees(e_yaw):+.1f}° (по карте)')
+                        f'вбок {e_lat * 1000:+.0f} мм, курс {math.degrees(e_yaw):+.1f}° (по карте){tof}')
         except Cancelled:
             self.halt()
             self.status('отменено')

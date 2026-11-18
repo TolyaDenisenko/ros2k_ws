@@ -39,6 +39,7 @@
   <exec_depend>octomap_server</exec_depend>
   <exec_depend>topic_tools</exec_depend>
   <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>sensor_msgs_py</exec_depend>
   <exec_depend>moveit_msgs</exec_depend>
   <exec_depend>control_msgs</exec_depend>
 

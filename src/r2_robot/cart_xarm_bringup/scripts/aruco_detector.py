@@ -10,6 +10,8 @@ aruco_detector — находит метку ArUco на кадре камеры 
   /detected_dock_pose  то же — вход Nav2 docking (SimpleChargingDock, external detection);
   /aruco/image         кадр с контуром и осями метки (только если на него кто-то подписан);
   /aruco/status        текст: «метка 0: 1.23 м, угол 4.5°» или «метки не видно».
+  /aruco/id_<N>/pose   поза КАЖДОЙ найденной метки, отдельно по номеру (независимо от marker_id):
+                       парковка у нужного стола берёт свою метку (table_parking.py marker_id).
 
 Как считается поза
   1. углы метки на кадре (cv2.aruco) -> направление на метку и её поворот в плоскости (solvePnP,
@@ -95,6 +97,7 @@ class ArucoDetector(Node):
         self.pub_dock = self.create_publisher(PoseStamped, '/detected_dock_pose', 10)
         self.pub_img = self.create_publisher(Image, '/aruco/image', 1)
         self.pub_status = self.create_publisher(String, '/aruco/status', 10)
+        self.pub_by_id = {}          # номер метки -> издатель /aruco/id_<N>/pose
         self.create_subscription(CameraInfo, self.get_parameter('camera_info_topic').value,
                                  self.on_info, 1)
         self.create_subscription(Image, self.get_parameter('image_topic').value, self.on_image, 1)
@@ -128,11 +131,18 @@ class ArucoDetector(Node):
         corners, ids, _ = self.detect(gray)
         want = int(self.get_parameter('marker_id').value)
         found = None
-        if ids is not None:
-            for c, i in zip(corners, ids.ravel()):
-                if want < 0 or int(i) == want:
-                    found = (c.reshape(4, 2).astype(np.float32), int(i))
-                    break
+        # позы всех меток: каждая — в свой топик; «главная» (marker_id) — как раньше
+        for c4, i in zip(corners, ids.ravel()) if ids is not None else []:
+            c4 = c4.reshape(4, 2).astype(np.float32)
+            pose = self.marker_pose(m, c4)
+            if pose is None:
+                continue
+            i = int(i)
+            if i not in self.pub_by_id:
+                self.pub_by_id[i] = self.create_publisher(PoseStamped, f'/aruco/id_{i}/pose', 10)
+            self.pub_by_id[i].publish(pose[0])
+            if found is None and (want < 0 or i == want):
+                found = (c4, i, pose)
         if found is None:
             self.pub_status.publish(String(data='метки не видно'))
             if self.seen is not False:
@@ -140,10 +150,23 @@ class ArucoDetector(Node):
             self.seen = False
             self.debug(m, a, ch, None, None, None)
             return
-        c, mid = found
+        c, mid, (p, t, R, src, rvec, tvec) = found
+        self.pub_pose.publish(p)
+        self.pub_dock.publish(p)
+        dist = float(np.linalg.norm(t))
+        # угол между осью камеры и нормалью метки (0° — метка смотрит прямо в камеру)
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, -R[2, 2]))))
+        self.pub_status.publish(String(data=f'метка {mid}: {dist:.2f} м, угол {ang:.1f}° ({src})'))
+        if self.seen is not True:
+            self.get_logger().info(f'метка {mid} найдена: {dist:.2f} м')
+        self.seen = True
+        self.debug(m, a, ch, c, rvec, tvec)
+
+    def marker_pose(self, m, c):
+        """Углы метки -> (PoseStamped, t, R, источник, rvec, tvec) или None."""
         ok, rvec, tvec = cv2.solvePnP(self.obj, c, self.K, self.D, flags=cv2.SOLVEPNP_IPPE_SQUARE)
         if not ok:
-            return
+            return None
         R, _ = cv2.Rodrigues(rvec)
         t = tvec.ravel().astype(np.float64)
         src = 'по углам'
@@ -156,16 +179,7 @@ class ArucoDetector(Node):
         p.header = m.header
         p.pose.position.x, p.pose.position.y, p.pose.position.z = map(float, t)
         p.pose.orientation.x, p.pose.orientation.y, p.pose.orientation.z, p.pose.orientation.w = q
-        self.pub_pose.publish(p)
-        self.pub_dock.publish(p)
-        dist = float(np.linalg.norm(t))
-        # угол между осью камеры и нормалью метки (0° — метка смотрит прямо в камеру)
-        ang = math.degrees(math.acos(max(-1.0, min(1.0, -R[2, 2]))))
-        self.pub_status.publish(String(data=f'метка {mid}: {dist:.2f} м, угол {ang:.1f}° ({src})'))
-        if self.seen is not True:
-            self.get_logger().info(f'метка {mid} найдена: {dist:.2f} м')
-        self.seen = True
-        self.debug(m, a, ch, c, rvec, tvec)
+        return p, t, R, src, rvec, tvec
 
     def refine_with_depth(self, m, c, R_pnp):
         """Плоскость по глубине внутри метки -> (центр, поворот) или None."""

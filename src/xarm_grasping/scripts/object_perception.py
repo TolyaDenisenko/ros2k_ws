@@ -38,6 +38,10 @@ id объекта (<класс>_<n>) сохраняется между расп�
   table_height 0.0 (ожидаемая высота стола в base_frame)  table_search 0.05
   voxel 0.01 (ячейка сегментации)  max_points 60000  max_range 1.2  max_height 0.30  min_points 20
   held_exclude_radius 0.12  match_radius 0.05
+  min_object_height 0.0 — кластеры ниже этого не предметы: рука на тележке смотрит на плиту, а соседний
+               стол на 1 см выше и иначе режется на плоские «коробки»
+  exclude_base_radius 0.0 — >0: точки ближе этого к оси основания руки (x, y в base_frame)
+               отбрасываются: рука на тележке, смотря на плиту рядом с собой, видит своё основание
   label_frames 3 (кадров подряд, чтобы объект на месте сменил класс)
   rules_file '' (пусто — share/xarm_grasping/config/objects.yaml)
   period 1.0 (с; 0 — распознавать только по запросу action)
@@ -103,6 +107,8 @@ class ObjectPerception(Node):
         dp('max_height', 0.30)
         dp('min_points', 20)
         dp('held_exclude_radius', 0.12)
+        dp('min_object_height', 0.0)     # м: ниже — не предмет (тележка: стол B на 1.1 см выше плиты)
+        dp('exclude_base_radius', 0.0)   # м: точки ближе к оси основания руки (в плане) отбросить
         dp('match_radius', 0.05)
         dp('label_frames', 3)
         dp('rules_file', '')
@@ -272,6 +278,9 @@ class ObjectPerception(Node):
         pts = pts[np.linalg.norm(pts, axis=1) < g('max_range')]
         pts = P.decimate(pts, g('max_points'))
         pts = pts @ quat_to_rot(q.x, q.y, q.z, q.w).T + cam
+        rb = g('exclude_base_radius')
+        if rb > 0:      # основание руки (рука на тележке смотрит на плиту рядом с собой)
+            pts = pts[np.hypot(pts[:, 0], pts[:, 1]) > rb]
 
         table = P.fit_table(pts, g('table_height'), g('table_search'))
         if table is None:
@@ -297,6 +306,9 @@ class ObjectPerception(Node):
             f = P.fit_shape(c, coef)
             if f is None:
                 continue
+            hgt = f['dims'][0] if f['shape'] == P.SHAPE_CYLINDER else f['dims'][2]
+            if hgt < g('min_object_height'):
+                continue                       # плоское: соседняя поверхность (стол чуть выше плиты)
             if tcp is not None and np.linalg.norm(f['center'] - tcp) < g('held_exclude_radius'):
                 continue                       # объект в присоске
             label, conf = P.classify(f, self.rules)

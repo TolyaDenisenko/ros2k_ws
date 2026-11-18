@@ -70,7 +70,7 @@ class ModeManager(Node):
         dp('manipulation_args', 'use_moveit:=true camera_bridge:=false')
         dp('nav_manager', '/lifecycle_manager_navigation')
         dp('pause_nav', True)                               # ставить Nav2 на паузу в режиме работы
-        dp('move_group_timeout', 120.0)                     # с: ждать move_group после запуска
+        dp('move_group_timeout', 240.0)                     # с: ждать move_group после запуска
         dp('stop_timeout', 20.0)                            # с: ждать остановки процессов руки
         dp('arm_speed', 0.4)                                # рад/с: прямое движение в позу (без MoveIt)
         dp('velocity_scaling', 0.3)                         # MoveIt
@@ -169,7 +169,8 @@ class ModeManager(Node):
         r = self.wait(self.nav_cli.call_async(ManageLifecycleNodes.Request(command=command)), 60.0,
                       f'Nav2 {name}')
         if not r.success:
-            raise ModeError(f'Nav2 не {name}')
+            # повторная пауза/снятие (Nav2 уже в нужном состоянии) тоже даёт false — не роняем переход
+            self.say(f'⚠ Nav2 не {name} (возможно, уже был в этом состоянии)')
 
     def move_group_in_graph(self):
         """move_group виден в графе ROS: есть сервис send_goal действия /move_action.
@@ -290,11 +291,18 @@ class ModeManager(Node):
                     raise ModeError('процессы руки завершились при старте (лог ~/.ros/log/mode_manager_manipulation.log)')
                 if time.monotonic() > end:
                     raise ModeError(f'move_group не поднялся за {self.p("move_group_timeout"):.0f} с')
-            # граф показал сервер; проверяем, что к нему действительно можно подключиться
-            c = self.new_move_client(30.0)
-            if c is None:
-                raise ModeError('move_group виден в графе, но /move_action не отвечает 30 с')
-            c.destroy()
+            # граф показал сервер; проверяем, что к нему действительно можно подключиться. Сразу после
+            # запуска move_group обнаружение по DDS бывает медленным: 2026-11-18 клиенты не видели
+            # /move_action 1–2 мин (сервисы move_group при этом отвечали) — пробуем до таймаута.
+            while True:
+                c = self.new_move_client(15.0)
+                if c is not None:
+                    c.destroy()
+                    break
+                if time.monotonic() > end:
+                    raise ModeError(f'move_group виден в графе, но /move_action не отвечает '
+                                    f'{self.p("move_group_timeout"):.0f} с')
+                self.say(f'жду подключения к /move_action ({time.monotonic() - t0:.0f} с)')
             self.say(f'move_group готов через {time.monotonic() - t0:.0f} с')
             self.say('→ работа: 4/4 снимаю руку с тормоза')
             self.call_park(False)

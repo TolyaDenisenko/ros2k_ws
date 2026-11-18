@@ -11,7 +11,13 @@ pick_by_name — «возьми куб 2»: принимает команду т
   да | yes | ок        — в диалоге: взять показанный предмет;
   нет | no | дальше    — в диалоге: показать следующий;
   стоп | отмена | stop — отменить диалог и текущее взятие;
-  список | list        — ответить, что есть на столе.
+  список | list        — ответить, что есть на столе;
+  посмотри | осмотр | look — рука в позу наблюдения, свежее распознавание, список с номерами
+                         («куб 1, цилиндр 1, цилиндр 2»); нужен look_before или observe_pose;
+  возьми всё | всё | all — взять все предметы по очереди, пока на столе что-то есть;
+  выгрузи | разгрузи | выложи всё | unload — переставить всё С ТЕЛЕЖКИ на стол по полям:
+                         цилиндры — в unload_zone_cylinder, остальное — в unload_zone_box (рука на тележке).
+Слова «возьми», «бери», «take», «pick» в начале команды можно писать: «возьми куб 2» = «куб 2».
 Названия и синонимы — config/object_catalog.yaml.
 
 Номер предмета — порядковый номер среди предметов ЭТОГО класса на столе, считая по положению:
@@ -36,6 +42,19 @@ pick_by_name — «возьми куб 2»: принимает команду т
                сторон (сервис /survey_objects, узел survey_objects.py), и класс берётся из уточнённого
                результата /objects_refined; нет сервиса или осмотр не удался — работаем как раньше
   min_refined_score 0.15 — итог голосования ниже — не верим ему, класс по размерам
+  look_before false — true: перед каждой командой (список, взять, всё) рука встаёт в позу наблюдения
+               observe_pose и вызывается /detect_objects (свежий список). Нужно, когда распознавание
+               не идёт само по таймеру (рука на тележке: cart_pick_stack.launch.py)
+  observe_pose [] — [x, y, z] присоски в base_frame для «посмотри» и look_before (присоска вниз)
+  table_area [] — [x0, x1, y0, y1] в base_frame: что считать предметами на столе (остальное — не
+               видим и не берём); на тележке — сторона стола, без плиты с грузом
+  unload_observe_pose [] — поза наблюдения для «выгрузи»: в кадре и плита тележки, и поля стола
+  unload_area [] — [x0, x1, y0, y1]: где лежит груз (плита тележки)
+  unload_zone_cylinder '', unload_zone_box '' — зоны (place_zones) для цилиндров и остального
+  unload_table_height 0.0, load_table_height 0.0 — высота «стола» для object_perception при выгрузке
+               (плита) и после неё (стол); observe_pose pick_place_server тоже переключается
+  zone '' — куда ставить: пусто — из каталога (у классов там пусто — по правилам зон); на тележке
+               cart_plate — плита тележки
 """
 import json
 import os
@@ -58,13 +77,23 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
-from xarm_grasping_msgs.action import PickPlace
-from xarm_grasping_msgs.msg import DetectedObjectArray
+from geometry_msgs.msg import Pose
+from moveit_msgs.action import MoveGroup
+from moveit_msgs.msg import Constraints, MoveItErrorCodes, OrientationConstraint, PositionConstraint
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from shape_msgs.msg import SolidPrimitive
+from xarm_grasping_msgs.action import DetectObjects, PickPlace
+from xarm_grasping_msgs.msg import DetectedObject, DetectedObjectArray
 
 YES = {'да', 'yes', 'y', 'ок', 'ok', 'этот', 'верно'}
 NO = {'нет', 'no', 'n', 'дальше', 'next', 'другой'}
 STOP = {'стоп', 'stop', 'отмена', 'cancel'}
 LIST = {'список', 'list', 'что на столе'}
+LOOK = {'посмотри', 'осмотрись', 'осмотр', 'look', 'смотри'}
+ALL = {'всё', 'все', 'возьми всё', 'возьми все', 'бери всё', 'бери все', 'all', 'take all', 'pick all'}
+UNLOAD = {'выгрузи', 'разгрузи', 'выгрузи всё', 'выгрузи все', 'выложи всё', 'выложи все', 'unload'}
+VERBS = ('возьми', 'бери', 'взять', 'take', 'pick')
 
 
 def ordered(objs):
@@ -85,6 +114,16 @@ class PickByName(Node):
         dp('survey_before_pick', True)
         dp('survey_service', '/survey_objects')
         dp('min_refined_score', 0.15)
+        dp('look_before', False)
+        dp('observe_pose', [0.0])           # [x, y, z]; [0.0] — не задана
+        dp('zone', '')
+        dp('table_area', [0.0])
+        dp('unload_observe_pose', [0.0])
+        dp('unload_area', [0.0])
+        dp('unload_zone_cylinder', '')
+        dp('unload_zone_box', '')
+        dp('unload_table_height', 0.0)
+        dp('load_table_height', 0.0)        # [x0, x1, y0, y1] в base_frame: какие предметы «на столе»; [0.0] — все
         path = self.get_parameter('catalog').value or os.path.join(
             get_package_share_directory('xarm_grasping'), 'config', 'object_catalog.yaml')
         self.catalog = yaml.safe_load(open(path))['catalog']
@@ -92,6 +131,11 @@ class PickByName(Node):
         for cls, e in self.catalog.items():
             for a in e['aliases'] + [cls]:
                 self.alias[str(a).lower()] = cls
+        # «предмет» — всё, чей класс не из каталога (например, по размерам вышел общий «box»):
+        # его тоже видно в списке и можно взять («предмет 1», «возьми всё»)
+        self.catalog.setdefault('other', {'aliases': ['предмет', 'object', 'неизвестный'], 'zone': ''})
+        for a in self.catalog['other']['aliases'] + ['other']:
+            self.alias.setdefault(str(a).lower(), 'other')
         self.title = {cls: e['aliases'][0] for cls, e in self.catalog.items()}
 
         cbg = ReentrantCallbackGroup()
@@ -111,6 +155,8 @@ class PickByName(Node):
         self.create_subscription(CameraInfo, self.get_parameter('camera_info_topic').value,
                                  lambda m: setattr(self, 'cam', m), 1, callback_group=cbg)
         self.client = ActionClient(self, PickPlace, '/pick_place', callback_group=cbg)
+        self.move = ActionClient(self, MoveGroup, '/move_action', callback_group=cbg)
+        self.detect = ActionClient(self, DetectObjects, '/detect_objects', callback_group=cbg)
         self.refined = {}          # id -> (класс, уверенность) после осмотра
         self.create_subscription(DetectedObjectArray, '/objects_refined', self.on_refined, latched,
                                  callback_group=cbg)
@@ -125,6 +171,9 @@ class PickByName(Node):
         self.dialog = None         # {'cls', 'cands': [...], 'i': int}
         self.shown = None          # (предмет, подпись, подпись на картинке) пока открыт диалог
         self.busy = False
+        self.stop_all = False
+        self.ov = {}                # подмена параметров на время «выгрузи»
+        self.zone_for = None        # выбор зоны по предмету на время «выгрузи»
         self.goal_handle = None
         self.lock = threading.Lock()
         # пока диалог открыт, подсказку на картинке обновляем раз в секунду: окно, подключившееся
@@ -182,12 +231,30 @@ class PickByName(Node):
             return o.detector_label
         return o.label
 
+    def p(self, name):
+        """Параметр с учётом подмены на время «выгрузи»."""
+        return self.ov[name] if name in self.ov else self.get_parameter(name).value
+
+    def on_table(self, o):
+        """Предмет в рабочей области стола (table_area). На тележке камера из позы наблюдения видит и
+        плиту с уже собранным грузом — его не считаем и не берём снова."""
+        a = list(self.p('table_area'))
+        if len(a) != 4:
+            return True
+        x, y = o.pose.position.x, o.pose.position.y
+        return a[0] <= x <= a[1] and a[2] <= y <= a[3]
+
     def by_class(self, cls):
-        return ordered([o for o in self.objects if self.cls_of(o) == cls])
+        if cls == 'other':
+            known = set(self.catalog) - {'other'}
+            return ordered([o for o in self.objects if self.cls_of(o) not in known and self.on_table(o)])
+        return ordered([o for o in self.objects if self.cls_of(o) == cls and self.on_table(o)])
 
     def parse(self, text):
         """-> (класс, номер или 0) либо (None, 0)."""
         words = text.lower().replace(',', ' ').split()
+        if words and words[0] in VERBS:
+            words = words[1:]
         number = 0
         if words and words[-1].isdigit():
             number = int(words[-1])
@@ -202,8 +269,14 @@ class PickByName(Node):
             return
         if text in STOP:
             return self.cancel()
-        if text in LIST:
+        if text in LIST and not self.get_parameter('look_before').value:
             return self.list_objects()
+        if text in LIST or text in LOOK:
+            return self.run_bg(self.look_and_list)
+        if text in ALL:
+            return self.run_bg(self.take_all)
+        if text in UNLOAD:
+            return self.run_bg(self.unload)
         if self.dialog and text in YES:
             return self.confirm()
         if self.dialog and text in NO:
@@ -219,6 +292,8 @@ class PickByName(Node):
         try:
             self.refined = {}
             self.run_survey()
+            if self.get_parameter('look_before').value and not self.look():
+                return
         finally:
             self.busy = False
         cands = self.by_class(cls)
@@ -235,12 +310,193 @@ class PickByName(Node):
         self.ask()
 
     def list_objects(self):
-        parts = []
+        parts, names = [], []
         for cls in self.catalog:
-            n = len(self.by_class(cls))
-            if n:
-                parts.append(f'{self.title[cls]} — {n}')
-        self.say('list', 'на столе: ' + (', '.join(parts) if parts else 'ничего не видно'))
+            objs = self.by_class(cls)
+            if objs:
+                parts.append(f'{self.title[cls]} — {len(objs)}')
+                names += [f'{self.title[cls]} {i + 1}' for i in range(len(objs))]
+        if not names:
+            return self.say('list', 'на столе: ничего не видно')
+        self.say('list', f'на столе {len(names)}: ' + ', '.join(names) + ' (' + ', '.join(parts) + ')')
+
+    # ------------------------------------------------------------ посмотреть / взять всё
+    def run_bg(self, fn):
+        if self.busy:
+            return self.say('busy', 'занят: уже выполняю команду. Скажите «стоп», чтобы отменить')
+        self.dialog = None
+        self.busy = True
+        self.stop_all = False
+
+        def job():
+            try:
+                fn()
+            except Exception as e:      # noqa: BLE001
+                self.say('error', f'ошибка: {e}')
+            finally:
+                self.busy = False
+        threading.Thread(target=job, daemon=True).start()
+
+    def wait(self, fut, timeout):
+        end = time.monotonic() + timeout
+        while not fut.done() and time.monotonic() < end:
+            time.sleep(0.05)
+        return fut.result() if fut.done() else None
+
+    def go_observe(self):
+        xyz = list(self.p('observe_pose'))
+        if len(xyz) != 3:
+            return True                     # поза не задана — смотрим оттуда, где рука сейчас
+        if not self.move.wait_for_server(timeout_sec=30.0):
+            self.say('error', 'нет MoveIt (/move_action)')
+            return False
+        g = MoveGroup.Goal()
+        r = g.request
+        r.group_name = 'xarm6'
+        pc = PositionConstraint()
+        pc.header.frame_id = pc_frame = self.get_parameter('base_frame').value
+        pc.link_name = 'link_tcp'
+        pc.constraint_region.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.002])]
+        c = Pose()
+        c.position.x, c.position.y, c.position.z = (float(v) for v in xyz)
+        c.orientation.w = 1.0
+        pc.constraint_region.primitive_poses = [c]
+        pc.weight = 1.0
+        oc = OrientationConstraint()
+        oc.header.frame_id = pc_frame
+        oc.link_name = 'link_tcp'
+        # присоска вниз: Rx(pi) = (1, 0, 0, 0). w обнулить явно — по умолчанию w = 1
+        oc.orientation.x, oc.orientation.y, oc.orientation.z, oc.orientation.w = 1.0, 0.0, 0.0, 0.0
+        oc.absolute_x_axis_tolerance = oc.absolute_y_axis_tolerance = oc.absolute_z_axis_tolerance = 0.05
+        oc.weight = 1.0
+        r.goal_constraints = [Constraints(position_constraints=[pc], orientation_constraints=[oc])]
+        r.num_planning_attempts, r.allowed_planning_time = 5, 5.0
+        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = 0.3
+        r.start_state.is_diff = True
+        g.planning_options.planning_scene_diff.is_diff = True
+        g.planning_options.planning_scene_diff.robot_state.is_diff = True
+        for _ in range(3):          # MoveIt не знает корпуса тележки: случайный путь иногда не проходит
+            gh = self.wait(self.move.send_goal_async(g), 30.0)
+            res = self.wait(gh.get_result_async(), 120.0) if gh and gh.accepted else None
+            if res is not None and res.result.error_code.val == MoveItErrorCodes.SUCCESS:
+                return True
+        self.say('error', 'не смог встать в позу наблюдения')
+        return False
+
+    def look(self):
+        """Поза наблюдения и свежее распознавание: self.objects обновлён. False — не получилось."""
+        self.say('look', 'смотрю на стол…')
+        if not self.go_observe():
+            return False
+        if not self.detect.wait_for_server(timeout_sec=30.0):
+            self.say('error', 'нет распознавания (/detect_objects)')
+            return False
+        for _ in range(4):          # сразу после движения кадр бывает смазан — повторить
+            gh = self.wait(self.detect.send_goal_async(DetectObjects.Goal(update_scene=True)), 30.0)
+            r = self.wait(gh.get_result_async(), 60.0) if gh and gh.accepted else None
+            if r is not None and r.result.success and r.result.objects.objects:
+                self.objects = list(r.result.objects.objects)
+                return True
+            time.sleep(2.0)
+        self.objects = []
+        return True
+
+    def look_and_list(self):
+        if self.look():
+            self.list_objects()
+
+    def pick_sync(self, cls, number, obj):
+        """Взять и дождаться итога. True — поставлен."""
+        if not self.client.wait_for_server(timeout_sec=30.0):
+            self.say('error', 'нет сервера /pick_place (запущен ли MoveIt?)')
+            return False
+        title = f'{self.title[cls]} {number}'
+        self.say('picking', f'беру {title}', cls, number, obj.id)
+        zone = (self.zone_for(obj) if self.zone_for else
+                self.get_parameter('zone').value or self.catalog[cls].get('zone', ''))
+        gh = self.wait(self.client.send_goal_async(
+            PickPlace.Goal(object_id=obj.id, zone=zone),
+            feedback_callback=lambda m: self.say('progress', f'{title}: {m.feedback.stage} — '
+                                                 f'{m.feedback.detail}', cls, number, obj.id)), 30.0)
+        if gh is None or not gh.accepted:
+            self.say('error', f'{title}: задание отклонено', cls, number, obj.id)
+            return False
+        self.goal_handle = gh
+        r = self.wait(gh.get_result_async(), 300.0)
+        self.goal_handle = None
+        ok = r is not None and r.result.success
+        self.say('done' if ok else 'failed', f'готово: {title} поставлен' if ok else
+                 f'не удалось взять {title}: {r.result.message if r else "нет ответа"}', cls, number, obj.id)
+        return ok
+
+    def set_remote(self, node, **kw):
+        """Параметры другого узла (object_perception, pick_place_server). False — не вышло."""
+        cli = self.create_client(SetParameters, f'/{node}/set_parameters')
+        try:
+            if not cli.wait_for_service(timeout_sec=20.0):
+                return False
+            req = SetParameters.Request()
+            for k, v in kw.items():
+                pv = ParameterValue()
+                if isinstance(v, float):
+                    pv.type, pv.double_value = ParameterType.PARAMETER_DOUBLE, v
+                else:
+                    pv.type, pv.double_array_value = ParameterType.PARAMETER_DOUBLE_ARRAY, [float(x) for x in v]
+                req.parameters.append(Parameter(name=k, value=pv))
+            r = self.wait(cli.call_async(req), 20.0)
+            return r is not None and all(x.successful for x in r.results)
+        finally:
+            self.destroy_client(cli)
+
+    def unload(self):
+        """Всё с тележки — на стол по полям: цилиндры в unload_zone_cylinder, остальное в unload_zone_box."""
+        obs = list(self.get_parameter('unload_observe_pose').value)
+        area = list(self.get_parameter('unload_area').value)
+        zc, zb = self.get_parameter('unload_zone_cylinder').value, self.get_parameter('unload_zone_box').value
+        if len(obs) != 3 or len(area) != 4 or not (zc or zb):
+            return self.say('error', 'выгрузка не настроена (unload_observe_pose, unload_area, unload_zone_*)')
+        main_obs = list(self.get_parameter('observe_pose').value)
+        ok = (self.set_remote('object_perception', table_height=float(self.get_parameter('unload_table_height').value))
+              and self.set_remote('pick_place_server', observe_pose=obs))
+        if not ok:
+            return self.say('error', 'не смог переключить восприятие/pick_place на выгрузку')
+        self.ov = {'observe_pose': obs, 'table_area': area}
+        self.zone_for = lambda o: (zc if o.shape == DetectedObject.SHAPE_CYLINDER else zb) or zc or zb
+        self.say('unload', 'выгружаю с тележки на стол по полям…')
+        try:
+            self.take_all()
+        finally:
+            self.ov, self.zone_for = {}, None
+            self.set_remote('object_perception', table_height=float(self.get_parameter('load_table_height').value))
+            if len(main_obs) == 3:
+                self.set_remote('pick_place_server', observe_pose=main_obs)
+
+    def take_all(self):
+        """Взять все предметы по очереди. После каждого — свежий взгляд (предметы могли сдвинуться)."""
+        done, failed = 0, {}
+        while not self.stop_all:
+            if not self.look():
+                break
+            cands = []
+            for cls in self.catalog:
+                cands += [(cls, i + 1, o) for i, o in enumerate(self.by_class(cls))]
+            # неудачи считаем по МЕСТУ (клетка 3 см), а не по id: класс и id одного предмета между кадрами
+            # меняются («цилиндр 1» ↔ «предмет 1»), и по id он не пропускался (2026-11-18)
+            def spot(o):
+                return (round(o.pose.position.x / 0.03), round(o.pose.position.y / 0.03))
+            cands = [c for c in cands if failed.get(spot(c[2]), 0) < 2]  # дважды не вышло — пропустить
+            if not cands:
+                break
+            cands.sort(key=lambda c: failed.get(spot(c[2]), 0))          # неудачные — в конец очереди
+            cls, number, obj = cands[0]
+            if self.pick_sync(cls, number, obj):
+                done += 1
+            else:
+                failed[spot(obj)] = failed.get(spot(obj), 0) + 1
+        left = len([o for o in self.objects if self.on_table(o)])
+        where = 'на тележке' if self.zone_for else 'на столе'
+        self.say('done_all', f'{"выгрузил" if self.zone_for else "взял"} всё, что смог: {done} шт.'
+                 + (f'; осталось {where} {left}' if left else ''))
 
     # ------------------------------------------------------------ диалог «этот?»
     def ask(self):
@@ -274,6 +530,7 @@ class PickByName(Node):
         self.start_pick(d['cls'], d['i'] + 1, d['cands'][d['i']])
 
     def cancel(self):
+        self.stop_all = True
         self.dialog = None
         self.clear_marker()
         if self.goal_handle is not None:
@@ -289,7 +546,8 @@ class PickByName(Node):
             self.busy = True
         title = f'{self.title[cls]} {number}'
         self.say('picking', f'беру {title}', cls, number, obj.id)
-        goal = PickPlace.Goal(object_id=obj.id, zone=self.catalog[cls].get('zone', ''))
+        goal = PickPlace.Goal(object_id=obj.id,
+                              zone=self.get_parameter('zone').value or self.catalog[cls].get('zone', ''))
 
         def fb(m):
             self.say('progress', f'{title}: {m.feedback.stage} — {m.feedback.detail}', cls, number,

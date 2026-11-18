@@ -92,6 +92,7 @@ def generate_launch_description():
             'headless': LaunchConfiguration('headless'),
             'front_camera': 'true',
             'manipulation_nodes': LaunchConfiguration('manipulation_nodes'),
+            'vacuum_targets': LaunchConfiguration('vacuum_targets'),
             'arm_parked': LaunchConfiguration('arm_parked'),
             'arm_initial_positions': LaunchConfiguration('arm_initial_positions'),
             'gripper_camera_preview': LaunchConfiguration('gripper_camera_preview'),
@@ -131,15 +132,27 @@ def generate_launch_description():
     def nav2_action(context):
         arm_safety = LaunchConfiguration('arm_safety').perform(context).lower() == 'true'
         arm_lock = LaunchConfiguration('arm_lock').perform(context).lower() == 'true'
-        return [GroupAction([SetParameter('bond_timeout', 30.0), IncludeLaunchDescription(
+        composed = LaunchConfiguration('nav2_composition').perform(context).lower() == 'true'
+        params = nav2_params_file(share, arm_safety, arm_lock)
+        # navigation_launch.py при композиции только ЗАГРУЖАЕТ узлы в контейнер nav2_container,
+        # сам контейнер создаёт bringup_launch.py — у нас его создаём здесь (без него загрузка
+        # висела: вероятная причина «LoadComposableNodes подвисал» в 2026-10)
+        container = [Node(
+            package='rclcpp_components', executable='component_container_isolated',
+            name='nav2_container', output='screen',
+            parameters=[params, {'use_sim_time': True, 'autostart': True, 'bond_timeout': 30.0}])
+        ] if composed else []
+        return container + [GroupAction([SetParameter('bond_timeout', 30.0), IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(
                 get_package_share_directory('nav2_bringup'), 'launch', 'navigation_launch.py')),
             launch_arguments={
                 'use_sim_time': 'true',
-                'params_file': nav2_params_file(share, arm_safety, arm_lock),
+                'params_file': params,
                 'autostart': 'true',
-                # без композиции: с ней LoadComposableNodes подвисал на 2-м компоненте
-                'use_composition': 'False',
+                # по умолчанию без композиции: с ней LoadComposableNodes подвисал на 2-м компоненте
+                # (2026-10). nav2_composition:=true — все узлы Nav2 в одном процессе: меньше
+                # участников DDS (каждый живой процесс ест 30–50 % ядра на обнаружение).
+                'use_composition': 'True' if composed else 'False',
             }.items())])]
     nav2 = OpaqueFunction(function=nav2_action)
 
@@ -237,6 +250,12 @@ def generate_launch_description():
             'parking', default_value='true',
             description='table_parking: команда «паркуйся» (/park) — встать у стола боком, правым бортом '
                         '(нужен aruco:=true)'),
+        DeclareLaunchArgument(
+            'vacuum_targets', default_value='auto',
+            description='передаётся в cart_xarm6_gz: модели для вакуума (auto — как раньше)'),
+        DeclareLaunchArgument(
+            'nav2_composition', default_value='false',
+            description='true — Nav2 одним процессом (component_container): меньше нагрузка DDS'),
         DeclareLaunchArgument('spawn_x', default_value='-2.0'),
         DeclareLaunchArgument('spawn_y', default_value='0.0'),
         DeclareLaunchArgument('spawn_yaw', default_value='0.0'),

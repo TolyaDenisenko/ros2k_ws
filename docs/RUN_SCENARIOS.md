@@ -83,6 +83,14 @@ ros2 launch cart_xarm_bringup cart_nav_gz.launch.py headless:=true arm:=true
 остановлены, по `/cart_mode/work` колёса на тормоз, Nav2 на паузу, MoveIt/камера/вакуум
 запускаются; `/cart_mode/drive` — обратно. Подробно — [CART_MODES.md](CART_MODES.md).
 
+### 0.1б. Собрать со стола, отвезти, расставить
+
+`ros2 launch cart_xarm_bringup cart_pick_gz.launch.py`, затем `python3 tools/demo_cart_pick.py --out
+~/cart_pick_demo` — весь сценарий с двумя столами и снимками ([CART_PICK_DEMO.md](CART_PICK_DEMO.md)).
+Для навигации с рукой там включён `nav2_composition:=true` (Nav2 одним процессом); этот аргумент есть
+и у `cart_nav_gz` (по умолчанию `false`). Команды после парковки — «посмотри», «куб 2», «возьми всё»
+(`/pick_command`) — [CART_PICK_DEMO.md](CART_PICK_DEMO.md) §8.
+
 ### 0.2. Симуляция отдельно, окна отдельно (RViz, Gazebo)
 
 Удобный порядок работы: **сначала** запускается чисто процесс симуляции, без окон; **потом**, когда
