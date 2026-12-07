@@ -46,6 +46,8 @@ survey_objects — осмотр стола с разных сторон пере
   min_points 150 (меньше точек у предмета — геометрию не меняем)   points_topic /gripper_camera/points
   observe_joints [0, -0.596, -1.013, 0, 1.609, 0]   group xarm6   tip_link link_tcp
   base_frame link_base   optical_frame gripper_camera_color_optical_frame   detections_topic /detections
+  observe_pose [] — [x, y, z] присоски (вниз) вместо observe_joints (рука на тележке)
+  table_area [] — [x0, x1, y0, y1]: осматривать только эти предметы (на тележке — стол, не груз на плите)
 Нужны: MoveIt (use_moveit:=true) и нейросеть (detector:=true).
 use_sim_time не нужен (свежесть рамок — по времени прихода), поэтому исполнитель многопоточный дешёвый.
 """
@@ -58,7 +60,10 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped
 from moveit_msgs.action import MoveGroup
-from moveit_msgs.msg import Constraints, JointConstraint, MotionPlanRequest, MoveItErrorCodes
+from geometry_msgs.msg import Pose
+from moveit_msgs.msg import (Constraints, JointConstraint, MotionPlanRequest, MoveItErrorCodes,
+                             OrientationConstraint, PositionConstraint)
+from shape_msgs.msg import SolidPrimitive
 from moveit_msgs.srv import GetPositionIK
 from rclpy.action import ActionClient
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -175,7 +180,10 @@ class Survey(Node):
                      ('camera_info_topic', '/gripper_camera/color/camera_info'),
                      ('detections_topic', '/detections'), ('velocity_scaling', 0.4),
                      ('points_topic', '/gripper_camera/points'), ('margin', 0.015), ('voxel', 0.005),
-                     ('min_points', 150), ('debug_dir', ''), ('geometry', 'top')):
+                     ('min_points', 150), ('debug_dir', ''), ('geometry', 'top'),
+                     # рука на тележке: поза наблюдения как поза присоски [x, y, z] (присоска вниз) вместо
+                     # observe_joints; осматривать только предметы в table_area [x0, x1, y0, y1] (не груз на плите)
+                     ('observe_pose', [0.0]), ('table_area', [0.0])):
             dp(k, v)
         self.p = lambda k: self.get_parameter(k).value
         cbg = ReentrantCallbackGroup()
@@ -297,6 +305,42 @@ class Survey(Node):
         r = self.wait(gh.get_result_async(), 60.0)
         return r is not None and r.result.error_code.val == MoveItErrorCodes.SUCCESS
 
+    def goto_observe(self):
+        """Поза наблюдения: observe_pose (присоска вниз) если задана, иначе observe_joints."""
+        xyz = list(self.p('observe_pose'))
+        if len(xyz) != 3:
+            return self.goto_joints(self.p('observe_joints'))
+        if not self.move.wait_for_server(timeout_sec=5.0):
+            return False
+        req = MotionPlanRequest()
+        req.group_name = self.p('group')
+        req.num_planning_attempts, req.allowed_planning_time = 5, 5.0
+        req.max_velocity_scaling_factor = req.max_acceleration_scaling_factor = float(self.p('velocity_scaling'))
+        pc = PositionConstraint()
+        pc.header.frame_id = self.p('base_frame')
+        pc.link_name = self.p('tip_link')
+        pc.constraint_region.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[0.002])]
+        c = Pose()
+        c.position.x, c.position.y, c.position.z = (float(v) for v in xyz)
+        c.orientation.w = 1.0
+        pc.constraint_region.primitive_poses = [c]
+        pc.weight = 1.0
+        oc = OrientationConstraint()
+        oc.header.frame_id = self.p('base_frame')
+        oc.link_name = self.p('tip_link')
+        # присоска вниз: Rx(pi) = (1, 0, 0, 0); w обнулить явно — по умолчанию w = 1 (поворот на 90°)
+        oc.orientation.x, oc.orientation.y, oc.orientation.z, oc.orientation.w = 1.0, 0.0, 0.0, 0.0
+        oc.absolute_x_axis_tolerance = oc.absolute_y_axis_tolerance = oc.absolute_z_axis_tolerance = 0.05
+        oc.weight = 1.0
+        req.goal_constraints = [Constraints(position_constraints=[pc], orientation_constraints=[oc])]
+        req.start_state.is_diff = True
+        for _ in range(3):
+            gh = self.wait(self.move.send_goal_async(MoveGroup.Goal(request=req)), 10.0)
+            r = self.wait(gh.get_result_async(), 60.0) if gh is not None and gh.accepted else None
+            if r is not None and r.result.error_code.val == MoveItErrorCodes.SUCCESS:
+                return True
+        return False
+
     def camera_to(self, cam, target):
         """Камера в точку cam (base_frame), смотрит на target. True — доехала."""
         Rtc, ttc = self.tf(self.p('tip_link'), self.p('optical_frame'))
@@ -347,6 +391,12 @@ class Survey(Node):
         if self.k is None:
             return False, 'нет camera_info камеры запястья'
         objs = list(msg.objects)
+        area = list(self.p('table_area'))
+        if len(area) == 4:      # рука на тележке: только стол, не груз на плите
+            objs = [o for o in objs if area[0] <= o.pose.position.x <= area[1]
+                    and area[2] <= o.pose.position.y <= area[3]]
+            if not objs:
+                return False, 'на столе (table_area) нет предметов для осмотра'
         xy = np.array([[o.pose.position.x, o.pose.position.y] for o in objs])
         ctr = xy.mean(0)
         reach = max(float(np.max(np.linalg.norm(xy - ctr, axis=1))) + 0.08, 0.10)
@@ -360,7 +410,7 @@ class Survey(Node):
         arc = math.radians(float(self.p('arc_deg')))
         azs = [base_dir + (arc * (i / (n - 1) - 0.5) if n > 1 else 0.0) for i in range(n)]
         acc = {o.id: [] for o in objs}
-        if not self.goto_joints(self.p('observe_joints')):        # стартовый вид — из позы наблюдения
+        if not self.goto_observe():                                # стартовый вид — из позы наблюдения
             return False, 'рука не встала в позу наблюдения перед осмотром'
         t_obs = time.monotonic() + float(self.p('settle'))
         while time.monotonic() < t_obs:
@@ -428,7 +478,7 @@ class Survey(Node):
                 votes[oid][lab] = votes[oid].get(lab, 0.0) + sc
                 log[oid].append((f'ракурс {i + 1}', lab, round(sc, 2)))
         self.say('осмотр: возвращаю руку в позу наблюдения')
-        if not self.goto_joints(self.p('observe_joints')):
+        if not self.goto_observe():
             self.get_logger().warning('рука не вернулась в позу наблюдения')
         out = DetectedObjectArray()
         out.header, out.table_z = msg.header, msg.table_z

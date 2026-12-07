@@ -716,6 +716,8 @@ Gazebo), что и симуляция.
 | `test_pick_by_name.py` | проверка логики `pick_by_name.py` без симуляции: поддельные `/objects` и `/pick_place`, команды и ответы | нет |
 | `fake_xarm_vacuum.py` | подмена драйвера xArm (`/xarm/set_vacuum_gripper`, `/xarm/get_vacuum_gripper`) для проверки `vacuum_gripper_xarm.py` без руки | нет |
 | `check_survey_accuracy.py` | точность положения предметов: вид сверху (`/objects`) против осмотра (`/objects_refined`), правда — позы из Gazebo | А, `use_moveit:=true detector:=true` |
+| `run_sim_test.sh <домен> <каталог> <тест.py> [арг.]` | изолированная `cart_pick_gz` (до 3 попыток поднять Nav2), тест, замер промаха присоски, остановка | Б2 |
+| `sim_stop.py <раздел> [KILL]`, `shm_clean.py` | остановить тестовую симуляцию по `GZ_PARTITION`; удалить «мёртвые» файлы Fast DDS в `/dev/shm` | — |
 | `test_parking.py` | вызывает `/park`, ждёт итог и сравнивает позу тележки с идеальной стоянкой по Gazebo | Б2 |
 | `check_aruco_accuracy.py` | точность `aruco_detector.py`: переставляет тележку перед столом и сравнивает позу метки с правдой из Gazebo | Б2 |
 | `drive_traction_probe.py` | колёсный привод: проскальзывание колёс и наклон корпуса по командам `/cmd_vel` | Б1 в мире `cart_nav.world` |

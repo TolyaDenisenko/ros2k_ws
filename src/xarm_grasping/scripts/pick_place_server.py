@@ -49,6 +49,13 @@ zone из place_zones.yaml (пусто — по правилам для клас
                захвата камера слепая, а вид сверху даёт ошибку. Предмет сопоставляется по положению
                (не дальше refined_match_radius 0.04 м), осмотр не старше refined_max_age 600 с
 
+Прицельный взгляд (aim true; включён на тележке, cart_pick_stack.launch.py)
+  Из позы наблюдения предмет часто у края кадра, сбоку и под углом: центр и верх меряются со сдвигом
+  на сантиметры — присоска садится краем. Перед захватом камера встаёт ПРЯМО НАД предметом на высоте
+  aim_height над столом (предмет — в центре кадра, сверху), предмет распознаётся заново (без
+  обновления сцены MoveIt — с близкого ракурса видна только часть стола), и захват идёт по новому
+  центру и верху. Не нашёлся (дальше aim_match) — по прежним.
+
 Подтверждение захвата (одинаково в симуляции и на реальной руке)
   Источник правды — /vacuum_gripper/state (Bool): true = предмет удерживается.
   В симуляции его даёт vacuum_gripper_sim.py (объект приварен), на реальной руке —
@@ -118,6 +125,10 @@ class PickPlaceServer(Node):
         dp('use_refined', True)
         dp('refined_match_radius', 0.04)
         dp('refined_max_age', 600.0)
+        dp('aim', False)               # прицельный взгляд: камера прямо над предметом перед захватом
+        dp('aim_height', 0.45)         # м: камера над столом (object_perception min_view_height 0.42)
+        dp('aim_match', 0.05)          # м: тот же предмет в новом взгляде — не дальше этого по центру
+        dp('optical_frame', 'gripper_camera_color_optical_frame')
 
         cbg = ReentrantCallbackGroup()
         self.move = ActionClient(self, MoveGroup, '/move_action', callback_group=cbg)
@@ -126,6 +137,12 @@ class PickPlaceServer(Node):
         self.cartesian = self.create_client(GetCartesianPath, '/compute_cartesian_path',
                                             callback_group=cbg)
         self.detect = ActionClient(self, DetectObjects, '/detect_objects', callback_group=cbg)
+        self.last_pos = {}         # номер предмета -> (x, y) из последнего /objects
+        self.create_subscription(
+            DetectedObjectArray, '/objects',
+            lambda m: self.last_pos.update({o.id: (o.pose.position.x, o.pose.position.y) for o in m.objects}),
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE),
+            callback_group=cbg)
         self.find_place = ActionClient(self, FindPlacePose, '/find_place_pose',
                                        callback_group=cbg)
         self.vacuum = self.create_client(SetBool, '/vacuum_gripper/set', callback_group=cbg)
@@ -286,6 +303,40 @@ class PickPlaceServer(Node):
             self.get_logger().warning(f'не смог выключить вакуум: {e}')
         raise StepFailed(what)
 
+    def aim_at(self, o):
+        """Камера прямо над предметом, свежее распознавание без обновления сцены -> уточнённый предмет."""
+        gp = o.grasp_pose.position
+        h = o.dimensions[2] if o.shape == DetectedObject.SHAPE_BOX else o.dimensions[0]
+        table_z = gp.z - h
+        # где камера относительно кончика присоски (в системе TCP), при ориентации «присоска вниз»
+        t = self.tf_buffer.lookup_transform(self.p('tcp_frame'), self.p('optical_frame'),
+                                            rclpy.time.Time()).transform.translation
+        x, y, z, w = P.grasp_quat(0.0)
+        u = np.array([x, y, z])
+        v = np.array([t.x, t.y, t.z])
+        off = 2 * u.dot(v) * u + (w * w - u.dot(u)) * v + 2 * w * np.cross(u, v)   # в base_frame
+        cam = np.array([gp.x, gp.y, table_z + float(self.p('aim_height'))])
+        tcp = cam - off
+        self.stage('aim', f'камера над {o.id} ({gp.x:.3f}, {gp.y:.3f}), {self.p("aim_height"):.2f} м над столом')
+        self.plan_and_move(self.pose_at(tcp[0], tcp[1], tcp[2], (x, y, z, w)), 'прицельный взгляд')
+        time.sleep(0.5)               # кадр после остановки
+        r = self.call_action(self.detect, DetectObjects.Goal(update_scene=False), 15.0, 'распознавание')
+        if not r.success:
+            self.stage('aim', f'прицельное распознавание не удалось ({r.message}) — беру по прежним')
+            return o
+        best, bd = None, float(self.p('aim_match'))
+        for c in r.objects.objects:
+            d = math.hypot(c.grasp_pose.position.x - gp.x, c.grasp_pose.position.y - gp.y)
+            if d <= bd:
+                best, bd = c, d
+        if best is None:
+            self.stage('aim', 'предмет в прицельном взгляде не найден — беру по прежним')
+            return o
+        dz = (best.grasp_pose.position.z - gp.z) * 1000
+        self.stage('aim', f'уточнено: центр сдвинут на {bd * 1000:.0f} мм, верх на {dz:+.0f} мм')
+        best.id = o.id
+        return best
+
     def go_observe(self):
         x, y, z = self.p('observe_pose')
         self.stage('observe', 'поза наблюдения (камера высоко над столом)')
@@ -362,12 +413,24 @@ class PickPlaceServer(Node):
                 break
             self.stage('detect', f'{object_id} не виден — ещё раз')
             objs = self.detect_objects()
+        if object_id not in objs and object_id in self.last_pos:
+            # номер содержит класс (cylinder_0, box_0): если при повторном распознавании класс того же
+            # предмета сменился, сменился и номер — берём предмет на том же месте (2026-12-02)
+            px, py = self.last_pos[object_id]
+            near = [(math.hypot(o.pose.position.x - px, o.pose.position.y - py), k) for k, o in objs.items()]
+            if near and min(near)[0] <= 0.05:
+                d, k = min(near)
+                self.stage('detect', f'{object_id} теперь называется {k} (сдвиг {d * 1000:.0f} мм) — беру его')
+                objs[object_id] = objs[k]
         if object_id not in objs:
             raise StepFailed(f'объект {object_id} не найден (есть: {", ".join(objs) or "ничего"})')
         o: DetectedObject = objs[object_id]
         o, note = self.refine(o)
         if note:
             self.stage('detect', note)
+        if self.p('aim'):
+            self.moved = True
+            o = self.aim_at(o)
         gp = o.grasp_pose
         q = (gp.orientation.x, gp.orientation.y, gp.orientation.z, gp.orientation.w)
         top = gp.position.z

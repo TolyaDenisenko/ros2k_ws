@@ -57,6 +57,7 @@ pick_by_name — «возьми куб 2»: принимает команду т
                cart_plate — плита тележки
 """
 import json
+import math
 import os
 import threading
 import time
@@ -195,6 +196,9 @@ class PickByName(Node):
 
     def on_refined(self, msg):
         self.refined = {o.id: (o.detector_label, o.detector_score) for o in msg.objects if o.detector_label}
+        # те же голоса по месту: номер предмета содержит класс и может смениться между взглядами
+        self.refined_xy = [(o.pose.position.x, o.pose.position.y, o.detector_label, o.detector_score)
+                           for o in msg.objects if o.detector_label]
 
     def run_survey(self):
         """Осмотр стола с разных сторон (survey_objects). True — уточнённые классы получены."""
@@ -225,6 +229,11 @@ class PickByName(Node):
         """Класс предмета: итог осмотра с разных сторон, иначе название нейросети сверху (если ей
         верим), иначе по размерам."""
         lab, sc = self.refined.get(o.id, ('', 0.0))
+        if not lab:
+            for x, y, l2, s2 in getattr(self, 'refined_xy', []):
+                if math.hypot(o.pose.position.x - x, o.pose.position.y - y) <= 0.04:
+                    lab, sc = l2, s2
+                    break
         if lab and sc >= float(self.get_parameter('min_refined_score').value):
             return lab
         if o.detector_label and o.detector_score >= float(self.get_parameter('min_detector_score').value):
@@ -290,10 +299,11 @@ class PickByName(Node):
         self.dialog = None
         self.busy = True
         try:
-            self.refined = {}
-            self.run_survey()
+            # сначала свежий взгляд (номера предметов — по нему), потом осмотр под 45°: так голоса
+            # осмотра привязаны к тем же номерам. Прежние голоса не стираем, пока нет новых
             if self.get_parameter('look_before').value and not self.look():
                 return
+            self.run_survey()
         finally:
             self.busy = False
         cands = self.by_class(cls)
@@ -403,6 +413,7 @@ class PickByName(Node):
 
     def look_and_list(self):
         if self.look():
+            self.run_survey()             # осмотр под 45° (survey_before_pick): класс голосованием
             self.list_objects()
 
     def pick_sync(self, cls, number, obj):
@@ -474,6 +485,10 @@ class PickByName(Node):
     def take_all(self):
         """Взять все предметы по очереди. После каждого — свежий взгляд (предметы могли сдвинуться)."""
         done, failed = 0, {}
+        # один осмотр под 45° в начале (survey_before_pick): класс каждого предмета — голосованием
+        # нейросети с нескольких ракурсов; центр потом уточняет прицельный взгляд pick_place_server
+        if self.look():
+            self.run_survey()
         while not self.stop_all:
             if not self.look():
                 break

@@ -27,6 +27,8 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/pick_commands_test'))
     ap.add_argument('--one', default='возьми цилиндр 1', help='команда «взять конкретный»')
     ap.add_argument('--skip-park', action='store_true')
+    ap.add_argument('--aim', choices=['true', 'false', 'keep'], default='keep',
+                    help='включить/выключить прицельный взгляд pick_place_server перед командами')
     a = ap.parse_args()
     rclpy.init()
     d = D.Demo(a.out)
@@ -58,6 +60,9 @@ def main():
         if not d.mode('work'):
             return
         d.until(lambda: st['text'].startswith('готов'), 120)       # pick_by_name запущен
+        if a.aim != 'keep':
+            d.set_params('pick_place_server', aim=(a.aim == 'true'))
+            print(f'   прицельный взгляд: {a.aim}', flush=True)
         d.clear_scene()
         command('посмотри', ('на столе', 'не смог', 'нет '), 240)
         d.snap('look', ('table_a', 'gripper', 'overhead'))
