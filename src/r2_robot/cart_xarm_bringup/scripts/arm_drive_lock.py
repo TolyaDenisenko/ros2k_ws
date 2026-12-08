@@ -33,6 +33,12 @@ arm_parking (auto_park_on_drive): он слушает /cmd_vel ПОСЛЕ зам
   вход   /cart_brake (std_msgs/Bool, transient_local) — тормоз колёс: true — замок закрыт ВСЕГДА,
          даже если рука в позе для езды (режим «работа рукой», mode_manager.py). Нет сообщений —
          тормоз выключен, поведение как раньше.
+  sim_brake:=true (только симуляция) — тормоз ещё и «приваривает» тележку к миру: gz DetachableJoint
+         base_footprint ↔ brake_anchor (xacro sim_brake). Выход /cart_brake_sim/attach|detach (std_msgs/Empty
+         через мост), подтверждение /cart_brake_sim/state (String). Команда повторяется раз в 1 с, пока
+         состояние не совпадёт с тормозом. Без этого заторможенная тележка скользила в gz, пока работает
+         рука (7 см за 3 мин, docs/CART_DRIFT_REPORT.md). На реальной тележке тормоз — удержание колёс
+         моторами при нулевой скорости (замок закрыт и шлёт 0), параметр не нужен.
 
 Параметры
   drive_pose 'j1 j2 j3 j4 j5 j6' (рад, обязателен)   joints [joint1..joint6]
@@ -46,7 +52,7 @@ from geometry_msgs.msg import Twist, TwistStamped
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 
 
 class ArmDriveLock(Node):
@@ -91,6 +97,14 @@ class ArmDriveLock(Node):
         self.create_subscription(JointState, '/joint_states', self.on_joints, 10)
         self.brake = False
         self.create_subscription(Bool, '/cart_brake', self.on_brake, latched)
+        self.declare_parameter('sim_brake', False)
+        self.sim_brake = bool(self.get_parameter('sim_brake').value)
+        if self.sim_brake:
+            self.weld_state = None       # подтверждение плагина: True — приварена, None — не знаем
+            self.pub_attach = self.create_publisher(Empty, '/cart_brake_sim/attach', 10)
+            self.pub_detach = self.create_publisher(Empty, '/cart_brake_sim/detach', 10)
+            self.create_subscription(String, '/cart_brake_sim/state', self.on_weld_state, 10)
+            self.create_timer(1.0, self.sync_weld)
         self.create_timer(0.1, self.update)
         self.set_state(False, 'нет /joint_states руки')
         self.get_logger().info(
@@ -117,6 +131,21 @@ class ArmDriveLock(Node):
             self.get_logger().info('тормоз колёс ' + ('включён' if msg.data else 'снят'))
         self.brake = bool(msg.data)
         self.update()
+        if self.sim_brake:
+            self.sync_weld()
+
+    def on_weld_state(self, msg: String):
+        t = msg.data.lower()
+        state = 'attached' in t and 'detached' not in t
+        if state != self.weld_state:
+            self.get_logger().info('тормоз в симуляции: тележка ' + ('приварена к миру' if state else 'свободна'))
+        self.weld_state = state
+
+    def sync_weld(self):
+        """Симуляция: держать «сварку» тележки с миром в соответствии с тормозом."""
+        if self.weld_state == self.brake:
+            return
+        (self.pub_attach if self.brake else self.pub_detach).publish(Empty())
 
     def update(self):
         now = time.monotonic()

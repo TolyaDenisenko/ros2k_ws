@@ -114,6 +114,8 @@ class PickPlaceServer(Node):
         dp('approach_height', 0.10)
         dp('grasp_gap', 0.005)
         dp('place_drop', 0.006)
+        # опускание сорвалось, но присоска ближе этого к цели — кладём здесь; дальше — put_back
+        dp('place_tolerance', 0.015)
         dp('velocity_scaling', 0.3)
         dp('accel_scaling', 0.3)
         dp('planning_time', 5.0)
@@ -367,6 +369,32 @@ class PickPlaceServer(Node):
         p.orientation = t.rotation
         self.straight(p, 'вверх', avoid_collisions=False)
 
+    def tcp_z(self):
+        return self.tf_buffer.lookup_transform(self.p('base_frame'), self.p('tcp_frame'),
+                                               rclpy.time.Time()).transform.translation.z
+
+    def put_back(self, gp, z_grip, q, why):
+        """Опускание на место не удалось: вверх, назад к месту захвата, поставить и отпустить.
+        Всегда кончается StepFailed (сам pick_place не выполнен)."""
+        up = float(self.p('approach_height'))
+        self.stage('put_back', f'{why} — возвращаю предмет на место захвата')
+        try:
+            self.lift_up()
+            self.plan_and_move(self.pose_at(gp.position.x, gp.position.y, z_grip + up, q),
+                               'назад к месту захвата')
+            self.straight(self.pose_at(gp.position.x, gp.position.y,
+                                       z_grip + float(self.p('place_drop')), q),
+                          'опускание на место захвата', avoid_collisions=False)
+        except StepFailed as e2:
+            raise StepFailed(f'{why}; вернуть на место не удалось ({e2}), предмет в присоске')
+        self.set_vacuum(False)
+        time.sleep(0.5)
+        try:
+            self.lift_up()
+        except StepFailed as e2:
+            self.get_logger().warning(f'отход после возврата: {e2}')
+        raise StepFailed(f'{why}; предмет возвращён на место захвата')
+
     @staticmethod
     def pose_at(x, y, z, quat):
         p = Pose()
@@ -498,7 +526,16 @@ class PickPlaceServer(Node):
                            'перенос')
         self.require_held('предмет потерян при переносе')
         self.stage('lower', 'вниз к столу')
-        self.straight(self.pose_at(place.x, place.y, tcp_place_z, q_place), 'опускание')
+        try:
+            self.straight(self.pose_at(place.x, place.y, tcp_place_z, q_place), 'опускание')
+        except StepFailed as e:
+            # исполнение могло остановиться почти у цели (GOAL_TOLERANCE_VIOLATED) — тогда кладём;
+            # иначе НЕ оставляем предмет в присоске (с ним нельзя ехать и брать следующий,
+            # прогоны 12/13 2026-12-08), а возвращаем его туда, откуда взяли
+            dz = self.tcp_z() - tcp_place_z
+            if abs(dz) > float(self.p('place_tolerance')):
+                self.put_back(gp, z, q, e)
+            self.stage('lower', f'{e}; присоска в {dz * 1000:.0f} мм от цели — кладу здесь')
 
         self.stage('release', self.set_vacuum(False))
         time.sleep(0.5)

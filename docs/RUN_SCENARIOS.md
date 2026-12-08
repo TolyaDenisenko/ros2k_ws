@@ -262,6 +262,7 @@ Gazebo (если без `headless:=true`) и RViz открываются на э
 
 Зоны, куда ставить объекты, — `xarm_grasping/config/place_zones.yaml` (`zone_boxes`,
 `zone_cylinders`); классы по размерам — `xarm_grasping/config/objects.yaml`.
+Что в зонах занято и что свободно — окно `ros2 run xarm_grasping place_map_view.py` (картинка `/place_zones/map` от `scene_manager`, [PLACE_MAP.md](PLACE_MAP.md)); `tools/run_sim_test.sh` пишет её кадры в `<каталог>/map/` (`tools/place_map_record.py`).
 
 ### 2.3. Запуск
 
@@ -502,6 +503,7 @@ ros2 launch cart_xarm_bringup cart_nav_gz.launch.py headless:=true arm:=true    
 | `headless` | `false` | **Рекомендуется `true`**: окно Gazebo ест 0.6–0.75 ядра, вместе с RViz и OctoMap процессор забивается (2026-10-29). Тележку и карты смотрите в RViz |
 | `use_octomap` | `true` | 3D-карта по передней камере (`octomap_server`). `false` — меньше нагрузка; Nav2 её не использует |
 | `arm_safety` | `false` | ограничения тележки с рукой ([REAL_ROBOT.md](REAL_ROBOT.md)): `config/nav2_cart_arm_safety.yaml` поверх `nav2_cart.yaml` — скорость 0.3 м/с, поворот 0.4 рад/с, разгон в `velocity_smoother` 0.5 м/с², зоны `stop`/`slowdown` в `collision_monitor`. Проверено 2026-11-15: цель `SUCCEEDED`, максимум 0.300 м/с. ⚠️ Стоп-зона не даст подъехать к столу ближе ~0.16 м |
+| `sim_brake` | `false` | тормоз колёс в симуляции «приваривает» тележку к миру (gz `DetachableJoint` `base_footprint` ↔ модель `brake_anchor` мира `cart_nav.world`): включает/снимает `arm_drive_lock` по `/cart_brake`. Нужны `arm_lock:=true` и мост `/cart_brake_sim/{attach,detach,state}` (есть в `gz_bridge_cart_pick.yaml`). `cart_pick_gz` ставит `true`. Без него тележка на тормозе скользила, пока работает рука ([CART_DRIFT_REPORT.md](CART_DRIFT_REPORT.md)) |
 | `arm_lock` | `false` | «замок» езды `arm_drive_lock.py` ([REAL_ROBOT.md](REAL_ROBOT.md) §3): `collision_monitor` публикует в `/cmd_vel_to_lock`, замок — в `/cmd_vel`. Команда доходит до колёс, только пока все суставы руки не дальше 0.1 рад от позы для езды (= `arm_initial_positions`) не меньше 0.5 с; иначе к колёсам идут нули, причина — в `/arm_drive_lock/reason`, состояние — в `/arm_drive_lock/state`. Руку в позу замок сам не возвращает. Работает и без `arm_safety`. Проверено 2026-11-15 вместе с `arm_safety` (§5, проверка 6). ⚠️ Всё, что пишет прямо в `/cmd_vel` (телеуправление с клавиатуры, `docking_server`), замок обходит |
 | `aruco` | `true` | детектор метки ArUco на торце стола (`aruco_detector.py`, стартует через 10 с): `/aruco/marker_pose`, `/detected_dock_pose`, `/aruco/status`, `/aruco/image` — для парковки, см. [NAV.md](NAV.md) §8а. `false` — экономия ~0.35 ядра (и без парковки) |
 | `parking` | `true` | узел `table_parking.py` (команда «паркуйся»: `/park`, `/park_command`, `/park/cancel`, `/park/status`), стартует с Nav2 через 30 с; работает только при `aruco:=true` ([NAV.md](NAV.md) §8б) |

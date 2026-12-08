@@ -106,6 +106,8 @@ def generate_launch_description():
         ' xarm_initial_positions:="', LaunchConfiguration('arm_initial_positions'), '"',
         ' arm_offset_xyz:="', LaunchConfiguration('arm_offset_xyz'), '"',
         ' arm_offset_rpy:="', LaunchConfiguration('arm_offset_rpy'), '"',
+        # тормоз тележки в симуляции (DetachableJoint к brake_anchor мира; мир должен его содержать)
+        ' sim_brake:=', LaunchConfiguration('sim_brake'),
     ])
     robot_description = {
         'robot_description': ParameterValue(
@@ -534,6 +536,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'arm_offset_rpy', default_value='0 0 0',
             description='Доп. поворот базы руки, рад'),
+        DeclareLaunchArgument(
+            'sim_brake', default_value='false',
+            description='тормоз тележки «сваркой» с миром (нужна модель brake_anchor в мире, '
+                        'включает arm_drive_lock sim_brake:=true; docs/CART_DRIFT_REPORT.md)'),
         # Каталог worlds/ — в пути ресурсов Gazebo: текстуры миров (worlds/materials/*.png, например
         # метка ArUco в cart_nav.world) задаются относительным путём и ищутся здесь
         AppendEnvironmentVariable('GZ_SIM_RESOURCE_PATH', os.path.join(

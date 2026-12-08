@@ -18,6 +18,11 @@
 
     <!-- ==================== Аргументы ==================== -->
     <xacro:arg name="use_sim" default="false" />
+    <!-- Тормоз тележки в симуляции (docs/CART_DRIFT_REPORT.md): true — DetachableJoint base_footprint ↔
+         модель brake_anchor мира (она должна быть в мире: worlds/cart_nav.world). Тормоз включает
+         arm_drive_lock (sim_brake:=true) по /cart_brake: /cart_brake_sim/attach|detach. Без него
+         заторможенная DiffDrive-тележка скользила на 7 см за 3 мин работы руки. -->
+    <xacro:arg name="sim_brake" default="false" />
     <xacro:arg name="robot_model" default="c2l-v3" />
     <xacro:arg name="simulator" default="ignition" />
     <xacro:arg name="enable_floor_tofs" default="true" />
@@ -111,6 +116,22 @@
             <gazebo reference="caster_wheel_right_joint"><preserveFixedJoint>true</preserveFixedJoint></gazebo>
             <gazebo reference="caster_wheel_left_link"><mu1>0.02</mu1><mu2>0.02</mu2></gazebo>
             <gazebo reference="caster_wheel_right_link"><mu1>0.02</mu1><mu2>0.02</mu2></gazebo>
+            <!-- Тормоз: «сварка» тележки с неподвижной опорой мира, пока тормоз включён. Как и у
+                 вакуума, плагин сваривает при загрузке — arm_drive_lock сразу отпускает (detach),
+                 если тормоз выключен. Соединение — с ТЕКУЩИМ взаимным положением. -->
+            <xacro:if value="$(arg sim_brake)">
+              <gazebo>
+                <plugin filename="gz-sim-detachable-joint-system" name="gz::sim::systems::DetachableJoint">
+                  <parent_link>base_footprint</parent_link>
+                  <child_model>brake_anchor</child_model>
+                  <child_link>link</child_link>
+                  <attach_topic>/cart_brake_sim/attach</attach_topic>
+                  <detach_topic>/cart_brake_sim/detach</detach_topic>
+                  <output_topic>/cart_brake_sim/state</output_topic>
+                  <suppress_child_warning>true</suppress_child_warning>
+                </plugin>
+              </gazebo>
+            </xacro:if>
             <!-- Состояние ведущих колёс: их не публикует ни ros2_control
                  (joint_state_broadcaster знает только суставы руки), ни что-то
                  ещё -> у drive_wheel_*_link не было TF ("No transform" в RViz).

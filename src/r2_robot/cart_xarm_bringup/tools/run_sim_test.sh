@@ -2,7 +2,9 @@
 # run_sim_test.sh — изолированная симуляция cart_pick_gz (до 3 попыток поднять Nav2) + тест.
 #   tools/run_sim_test.sh <ROS_DOMAIN_ID> <каталог вывода> <тест.py> [аргументы теста…]
 # Пример: tools/run_sim_test.sh 98 ~/survey_test tools/test_pick_commands.py --aim true
-# Пока идёт тест, пишет промах присоски (check_grasp_offset.py) в <каталог>/offset.csv.
+# Пока идёт тест, пишет промах присоски (check_grasp_offset.py) в <каталог>/offset.csv и
+# сдвиги тележки и груза относительно неё (cart_drift_log.py) в <каталог>/drift.{log,csv},
+# кадры карты зон (place_map_record.py) в <каталог>/map/.
 # В конце останавливает симуляцию. GZ_PARTITION=cpick_<домен>.
 
 DOM=$1; OUT=$2; TEST=$3; shift 3
@@ -28,6 +30,8 @@ done
 if [ $ok = 1 ]; then
   sleep 60
   (ROS_DOMAIN_ID=$DOM setsid python3 $T/check_grasp_offset.py --out $OUT/offset.csv > $OUT/offset.log 2>&1 &)
+  (ROS_DOMAIN_ID=$DOM GZ_PARTITION=$PART setsid python3 $T/cart_drift_log.py --out $OUT/drift.csv > $OUT/drift.log 2>&1 &)
+  (ROS_DOMAIN_ID=$DOM setsid python3 $T/place_map_record.py --out $OUT/map > $OUT/map_record.log 2>&1 &)
   ROS_DOMAIN_ID=$DOM GZ_PARTITION=$PART python3 "$TEST" --out "$OUT" "$@"
   echo "тест закончен"
   python3 - <<'P'
@@ -36,7 +40,7 @@ for p in os.listdir('/proc'):
     if p.isdigit():
         try:
             c = open(f'/proc/{p}/cmdline', 'rb').read().split(b'\0')
-            if len(c) > 1 and c[1].endswith(b'check_grasp_offset.py'): os.kill(int(p), signal.SIGINT)
+            if len(c) > 1 and (c[1].endswith(b'check_grasp_offset.py') or c[1].endswith(b'cart_drift_log.py') or c[1].endswith(b'place_map_record.py')): os.kill(int(p), signal.SIGINT)
         except OSError: pass
 P
   sleep 3; cat $OUT/offset.log

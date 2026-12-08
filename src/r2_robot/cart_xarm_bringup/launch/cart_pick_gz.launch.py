@@ -48,6 +48,8 @@ def generate_launch_description():
             'arm': 'true', 'arm_lock': 'true', 'arm_parked': 'true',
             'use_moveit': 'false', 'manipulation_nodes': 'false',
             'vacuum_targets': ' '.join(names),
+            # тормоз колёс в режиме «работа» держит тележку на месте (иначе в gz она скользила)
+            'sim_brake': 'true',
             'nav2_composition': L('nav2_composition'),
             'headless': L('headless'), 'use_rviz': L('use_rviz'), 'use_octomap': 'false',
             'arm_initial_positions': L('arm_initial_positions'),

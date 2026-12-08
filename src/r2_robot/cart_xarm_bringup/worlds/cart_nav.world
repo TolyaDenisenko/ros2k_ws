@@ -261,6 +261,17 @@
           <material><ambient>0.3 0.3 0.8 1</ambient><diffuse>0.3 0.3 0.8 1</diffuse></material></visual>
       </link>
     </model>
+    <!-- Опора тормоза тележки (sim_brake, docs/CART_DRIFT_REPORT.md): к её link тележка «приваривается»
+         DetachableJoint, пока колёса на тормозе. Не static (иначе DetachableJoint не цепляется), но
+         прикреплена к миру суставом; без столкновений и вида, под полом. -->
+    <model name="brake_anchor">
+      <pose>0 0 -1 0 0 0</pose>
+      <link name="link">
+        <inertial><mass>1.0</mass><inertia><ixx>0.01</ixx><iyy>0.01</iyy><izz>0.01</izz></inertia></inertial>
+      </link>
+      <joint name="fix" type="fixed"><parent>world</parent><child>link</child></joint>
+    </model>
+
     <!-- ARUCO BEGIN (генерирует tools/gen_aruco_marker.py, руками не править) -->
     <!--
       aruco_dock — метка ArUco DICT_4X4_50 id 0 для парковки тележки: на торце стола, обращена

@@ -41,6 +41,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node, SetParameter
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def _merge(base, over):
@@ -93,6 +94,7 @@ def generate_launch_description():
             'front_camera': 'true',
             'manipulation_nodes': LaunchConfiguration('manipulation_nodes'),
             'vacuum_targets': LaunchConfiguration('vacuum_targets'),
+            'sim_brake': LaunchConfiguration('sim_brake'),
             'arm_parked': LaunchConfiguration('arm_parked'),
             'arm_initial_positions': LaunchConfiguration('arm_initial_positions'),
             'gripper_camera_preview': LaunchConfiguration('gripper_camera_preview'),
@@ -202,7 +204,9 @@ def generate_launch_description():
     arm_lock = Node(
         package='cart_xarm_bringup', executable='arm_drive_lock.py', name='arm_drive_lock',
         parameters=[{'drive_pose': LaunchConfiguration('arm_initial_positions'),
-                     'cmd_vel_in': '/cmd_vel_to_lock', 'cmd_vel_out': '/cmd_vel'}],
+                     'cmd_vel_in': '/cmd_vel_to_lock', 'cmd_vel_out': '/cmd_vel',
+                     # тормоз /cart_brake ещё и «приваривает» тележку к миру (только симуляция)
+                     'sim_brake': ParameterValue(LaunchConfiguration('sim_brake'), value_type=bool)}],
         output='screen', condition=IfCondition(LaunchConfiguration('arm_lock')))
 
     return LaunchDescription([
@@ -253,6 +257,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'vacuum_targets', default_value='auto',
             description='передаётся в cart_xarm6_gz: модели для вакуума (auto — как раньше)'),
+        DeclareLaunchArgument(
+            'sim_brake', default_value='false',
+            description='тормоз колёс (/cart_brake) в симуляции «приваривает» тележку к миру: без него '
+                        'тележка скользит, пока работает рука (docs/CART_DRIFT_REPORT.md); нужен arm_lock'),
         DeclareLaunchArgument(
             'nav2_composition', default_value='false',
             description='true — Nav2 одним процессом (component_container): меньше нагрузка DDS'),
