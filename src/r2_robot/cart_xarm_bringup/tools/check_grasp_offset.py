@@ -6,7 +6,8 @@ check_grasp_offset — насколько точно присоска попад
 В момент захвата (/vacuum_gripper/held сменился с пустого на имя модели) берёт:
   * где кончик присоски: TF odom -> link_tcp (в симуляции тележки odom = мир Gazebo);
   * где центр предмета на самом деле: поза модели из Gazebo (/gz/object_pose, мост PosePublisher);
-и печатает промах в плане (мм) — расстояние от оси присоски до центра верхней грани. Пишет строки в
+и печатает промах в плане (мм) — расстояние от оси присоски до центра верхней грани. Ещё печатает
+каждый предмет, сдвинутый на 1 см и больше, когда его не держали (задела рука или соседний предмет). Пишет строки в
 --out (CSV) и в конце — среднее и максимум.
 
   # запущен cart_pick_gz (или arm_table_gz: там --frame world)
@@ -43,10 +44,25 @@ def main():
     st = {'held': ''}
     rows = []
 
+    rest = {}             # модель -> поза, когда её никто не держал (для поиска «задетых» предметов)
+
     def on_pose(m):
         for t in m.transforms:
             name = t.child_frame_id.split('::')[-1]
-            poses[name] = (t.transform.translation.x, t.transform.translation.y, t.transform.translation.z)
+            p = (t.transform.translation.x, t.transform.translation.y, t.transform.translation.z)
+            poses[name] = p
+            if st['held'] == name:
+                rest.pop(name, None)
+                continue
+            r = rest.get(name)
+            if r is None:
+                rest[name] = p
+            elif math.dist(r[:2], p[:2]) > 0.01:   # сдвинулся в плане на 1 см без захвата — задели
+                # (по высоте не смотрим: отпущенный предмет падает на place_drop ~2 см)
+                print(f'{time.strftime("%H:%M:%S")} {name}: СДВИНУТ без захвата на '
+                      f'{math.dist(r[:2], p[:2]) * 1000:.0f} мм ({r[0]:.3f}, {r[1]:.3f}) -> ({p[0]:.3f}, {p[1]:.3f})',
+                      flush=True)
+                rest[name] = p
 
     def on_held(m):
         prev, st['held'] = st['held'], m.data

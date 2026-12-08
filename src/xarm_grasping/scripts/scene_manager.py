@@ -130,6 +130,9 @@ class SceneManager(Node):
         dp('table_center', [0.3, 0.0])
         dp('table_size', [1.0, 1.2])
         dp('attach_radius', 0.08)
+        # зоны-хранилища (плита тележки): поставленный туда предмет едет вместе с рукой и сам не
+        # двигается — помнить его, даже когда камера его не видит (иначе следующий ставили на него)
+        dp('keep_zones', [''])
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self.base_frame, self.tcp_frame = g('base_frame'), g('tcp_frame')
         share = get_package_share_directory('xarm_grasping')
@@ -146,6 +149,7 @@ class SceneManager(Node):
         self.table_z = None
         self.scene_ids = set()       # объекты, которые сейчас в мире Planning Scene
         self.attached_id = ''        # объект в присоске (прикреплён в сцене)
+        self.last_place = {}         # id -> PoseStamped места, найденного find_place
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -190,8 +194,30 @@ class SceneManager(Node):
     def on_timer(self):
         self.publish_zones()
 
+    def in_keep_zone(self, o):
+        for name in self.get_parameter('keep_zones').value:
+            z = self.zones.get(name)
+            if not z:
+                continue
+            (cx, cy), (sx, sy) = z['center'], z['size']
+            if abs(o.pose.position.x - cx) <= sx / 2 + 0.02 and abs(o.pose.position.y - cy) <= sy / 2 + 0.02:
+                return True
+        return False
+
     def on_objects(self, msg: DetectedObjectArray):
         with self.lock:
+            # предметы в зонах-хранилищах, которых нет в новом кадре (камера туда не смотрит), — оставить
+            kept = []
+            for old in self.objects.values():
+                if old.id == self.attached_id or not self.in_keep_zone(old):
+                    continue
+                if any(math.hypot(n.pose.position.x - old.pose.position.x,
+                                  n.pose.position.y - old.pose.position.y) < 0.04 for n in msg.objects):
+                    continue
+                kept.append(old)
+            if kept:
+                msg.objects = list(msg.objects) + kept
+                self.get_logger().info(f'помню в зоне-хранилище (не в кадре): {[k.id for k in kept]}')
             self.objects = {o.id: o for o in msg.objects}
             self.table_z = msg.table_z
             attached = self.attached_id
@@ -264,6 +290,11 @@ class SceneManager(Node):
             # MoveIt возвращает объект в мир там, где он отпущен; уточнит следующий /objects
             self.get_logger().info(f'{self.attached_id} откреплён')
             self.scene_ids.add(self.attached_id)
+            ps = self.last_place.pop(self.attached_id, None)
+            with self.lock:
+                o = self.objects.get(self.attached_id)
+                if o is not None and ps is not None:
+                    o.pose = ps.pose           # там, куда его поставили (уточнит следующий кадр)
             self.attached_id = ''
 
     # ------------------------------------------------------------- зоны
@@ -338,6 +369,7 @@ class SceneManager(Node):
         ps.pose.position.z = float(table_z + height_of(o) / 2)
         ps.pose.orientation.z = math.sin(best_yaw / 2)
         ps.pose.orientation.w = math.cos(best_yaw / 2)
+        self.last_place[o.id] = ps
         return (True, f'{o.id} -> {zone} ({best[0]:.3f}, {best[1]:.3f}, '
                       f'поворот {math.degrees(best_yaw):.0f}°)', zone, ps)
 

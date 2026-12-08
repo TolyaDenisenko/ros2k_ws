@@ -40,6 +40,7 @@ from launch.substitutions import (Command, FindExecutable, LaunchConfiguration,
 from launch_ros.actions import ComposableNodeContainer, Node, SetParameter
 from launch_ros.descriptions import ComposableNode
 from launch_ros.parameter_descriptions import ParameterValue
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 # Верх столешницы в мире Gazebo = высота спавна базы руки (arm_table.world)
@@ -185,6 +186,9 @@ def generate_launch_description():
     object_perception = Node(
         package='xarm_grasping', executable='object_perception.py', name='object_perception',
         parameters=[{'use_sim_time': True, 'base_frame': 'link_base', 'table_height': 0.0,
+                     # 0 — распознавать только по запросу; сбор датасета ставит 0: иначе сцена MoveIt
+                     # копит предметы на старых местах (сборщик их переставляет) и рука «застревает»
+                     'period': ParameterValue(LaunchConfiguration('perception_period'), value_type=float),
                      # класс по картинке — только если запущен детектор
                      'detections_topic': PythonExpression(
                          ["'/detections' if '", LaunchConfiguration('detector'),
@@ -287,6 +291,9 @@ def generate_launch_description():
         # Старт = поза наблюдения pick_place_server (присоска вниз в (0.30, 0, 0.40)
         # над столом, камера ~0.47 м — видны все объекты и обе зоны; IK из
         # arm_goto_tcp.solve_ik). Объекты распознаются сразу после запуска.
+        DeclareLaunchArgument(
+            'perception_period', default_value='1.0',
+            description='период object_perception, с; 0 — только по запросу (для capture_dataset.py)'),
         DeclareLaunchArgument(
             'arm_initial_positions', default_value='0 -0.596 -1.013 0 1.609 0',
             description='Начальные углы joint1..joint6 (рад) через пробел'),
